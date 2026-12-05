@@ -17,6 +17,9 @@ function fileIcon(ext) {
 // 远程串流 = 画面传到这个网页里操作（stream.js）；本机运行 = 只在那台电脑上开窗口。
 // 浏览设备不是 Windows（手机/平板/Mac）时人不在那台电脑前，本机运行没有意义，只能串流。
 async function runExe(id, n) {
+  // 运行程序默认关闭，只能在桌面端打开（串流的 WebSocket 握手被拒时浏览器拿不到原因，故先问一次）
+  let st; try { st = await api('/api/state'); } catch (e) { return; }
+  if (!st.allowExe) { await uiAlert('已关闭网页端运行程序。如需使用，请在桌面端 系统设置 → 外部访问 打开「网页运行程序」。'); return; }
   const isWin = /Windows NT/.test(navigator.userAgent) && !/Windows Phone/.test(navigator.userAgent);
   const how = await uiChoice({
     choices: [
@@ -40,9 +43,11 @@ async function renderFiles(ctx) {
 // label 有值即嵌在详情页里：切换栏改为行内的小节标题，不当页顶工具栏吸顶
 async function drawFiles(host, ctx, label) {
   let nodes = ctx.nodes;
+  const gen = renderGen;
   if (!nodes) {
     host.innerHTML = '<div class="empty"><span class="spin"></span> 加载中…</div>';
-    let d; try { d = await api('/api/files?id=' + enc(ctx.id)); } catch (e) { return; }
+    let d; try { d = await api('/api/files?id=' + enc(ctx.id)); } catch (e) { if (gen === renderGen && e.message !== 'unauth') host.innerHTML = '<div class="empty">加载失败，请重试</div>'; return; }
+    if (gen !== renderGen) return;   // 已离开本页：别再重置缩略图队列、把旧作品的文件画进来
     if (d.error) { host.innerHTML = ''; host.appendChild(el('div', 'empty', d.error)); return; }
     nodes = d.nodes || [];
   }

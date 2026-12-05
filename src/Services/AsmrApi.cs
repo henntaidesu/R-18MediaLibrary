@@ -58,7 +58,7 @@ public static class AsmrApi
             return (false, "未配置 asmr.one 账号或密码");
         try
         {
-            using var client = Http.CreateClient(TimeSpan.FromSeconds(30));
+            var client = Http.Shared(TimeSpan.FromSeconds(30));   // 进程共用、不带 cookie 罐；token 逐请求写在 authorization 头上，勿 Dispose
             using var body = new FormUrlEncodedContent(new Dictionary<string, string>
             {
                 ["name"] = username,
@@ -168,7 +168,7 @@ public static class AsmrApi
             return false;
         try
         {
-            using var client = Http.CreateClient(TimeSpan.FromSeconds(30));
+            var client = Http.Shared(TimeSpan.FromSeconds(30));   // 进程共用、不带 cookie 罐；token 逐请求写在 authorization 头上，勿 Dispose
             using var req = new HttpRequestMessage(HttpMethod.Put, $"{ApiBase}/review")
             {
                 Content = new FormUrlEncodedContent(new Dictionary<string, string>
@@ -208,7 +208,7 @@ public static class AsmrApi
             }
             try
             {
-                using var client = Http.CreateClient(TimeSpan.FromSeconds(30));
+                var client = Http.Shared(TimeSpan.FromSeconds(30));   // 进程共用、不带 cookie 罐；token 逐请求写在 authorization 头上，勿 Dispose
                 using var req = new HttpRequestMessage(HttpMethod.Get, url);
                 req.Headers.TryAddWithoutValidation("authorization", $"Bearer {token}");
                 using var resp = await client.SendAsync(req);

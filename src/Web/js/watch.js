@@ -25,9 +25,21 @@ const FB_WATCH_INTERVALS = [
 const PX_WATCH_PACES = [1, 2, 3, 5, 10, 20, 30];
 const WATCH_TABS = [['fanbox', 'Pawchive'], ['pixiv', 'Pixiv'], ['dlsite', 'DLsite']];
 let watchTab = 'fanbox';   // fanbox | pixiv | dlsite：二级导航当前页（切分区不重置，回来仍停在上次那页）
-let _fbWatchPoll = null;
-let _pxWatchPoll = null;
-let _dlWatchPoll = null;
+const _watchPolls = {};   // fb / px / dl → visiblePoll 返回的 stop 函数
+
+// 检查进行中时每 1.5s 刷新一次状态，检查结束即停并重绘（同扫描/图床迁移的做法）。
+// 上一轮回来才排下一轮、页面在后台不请求（core.js 的 visiblePoll）；首轮也隔 1.5s——刚点「立即检查」时服务端可能还没开跑
+function pollWatchStatus(key, boxId, url, onDone) {
+  if (_watchPolls[key]) _watchPolls[key]();
+  _watchPolls[key] = visiblePoll(async () => {
+    const box = $(boxId);
+    if (!box || !box.isConnected) return false;
+    const s = await api(url);
+    if (!box.isConnected) return false;
+    box.textContent = s.busy ? '⏳ ' + (s.status || '正在检查…') : (s.summary || '');
+    if (!s.busy) { onDone(); return false; }
+  }, 1500, true);
+}
 
 async function renderWatchPage() {
   $('title').textContent = '';   // 同下载管理：页顶只留工具栏卡片，顶栏无内容时自动收起
@@ -179,18 +191,7 @@ function fbIntervalSelect(val, on) {
   return s;
 }
 
-// 检查进行中时每 1.5s 刷新一次状态，检查结束即停并重绘（同扫描/图床迁移的做法）
-function pollFbWatch(body) {
-  if (_fbWatchPoll) { clearInterval(_fbWatchPoll); _fbWatchPoll = null; }
-  _fbWatchPoll = setInterval(async () => {
-    const box = $('fbWatchStatus');
-    if (!box || !document.body.contains(box)) { clearInterval(_fbWatchPoll); _fbWatchPoll = null; return; }
-    let s;
-    try { s = await api('/api/fanbox/watches'); } catch (e) { return; }
-    box.textContent = s.busy ? '⏳ ' + (s.status || '正在检查…') : (s.summary || '');
-    if (!s.busy) { clearInterval(_fbWatchPoll); _fbWatchPoll = null; fbWatchRefresh(body); }
-  }, 1500);
-}
+function pollFbWatch(body) { pollWatchStatus('fb', 'fbWatchStatus', '/api/fanbox/watches', () => fbWatchRefresh(body)); }
 
 // ========== Pixiv：收藏监控 ==========
 
@@ -307,17 +308,7 @@ function pxGotoFavorites(uid) {
   pxGotoQuery('');
 }
 
-function pollPxWatch(body) {
-  if (_pxWatchPoll) { clearInterval(_pxWatchPoll); _pxWatchPoll = null; }
-  _pxWatchPoll = setInterval(async () => {
-    const box = $('pxWatchStatus');
-    if (!box || !document.body.contains(box)) { clearInterval(_pxWatchPoll); _pxWatchPoll = null; return; }
-    let s;
-    try { s = await api('/api/pixiv/watches'); } catch (e) { return; }
-    box.textContent = s.busy ? '⏳ ' + (s.status || '正在检查…') : (s.summary || '');
-    if (!s.busy) { clearInterval(_pxWatchPoll); _pxWatchPoll = null; pxWatchRefresh(body); }
-  }, 1500);
-}
+function pollPxWatch(body) { pollWatchStatus('px', 'pxWatchStatus', '/api/pixiv/watches', () => pxWatchRefresh(body)); }
 
 // ========== DLsite：社团监控 ==========
 
@@ -401,14 +392,4 @@ function dlWatchCard(w, body) {
   });
 }
 
-function pollDlWatch(body) {
-  if (_dlWatchPoll) { clearInterval(_dlWatchPoll); _dlWatchPoll = null; }
-  _dlWatchPoll = setInterval(async () => {
-    const box = $('dlWatchStatus');
-    if (!box || !document.body.contains(box)) { clearInterval(_dlWatchPoll); _dlWatchPoll = null; return; }
-    let s;
-    try { s = await api('/api/dlsite/watches'); } catch (e) { return; }
-    box.textContent = s.busy ? '⏳ ' + (s.status || '正在检查…') : (s.summary || '');
-    if (!s.busy) { clearInterval(_dlWatchPoll); _dlWatchPoll = null; dlWatchRefresh(body); }
-  }, 1500);
-}
+function pollDlWatch(body) { pollWatchStatus('dl', 'dlWatchStatus', '/api/dlsite/watches', () => dlWatchRefresh(body)); }

@@ -54,6 +54,8 @@ public partial class SettingsPage : UserControl
         FreeHostCombo.Items.Add(I18n.Tr("关闭"));
         WebEnableCombo.Items.Add(I18n.Tr("开启"));
         WebEnableCombo.Items.Add(I18n.Tr("关闭"));
+        WebAllowExeCombo.Items.Add(I18n.Tr("开启"));
+        WebAllowExeCombo.Items.Add(I18n.Tr("关闭"));
         ImageHostEnableCombo.Items.Add(I18n.Tr("开启"));
         ImageHostEnableCombo.Items.Add(I18n.Tr("关闭"));
         SsoEnableCombo.Items.Add(I18n.Tr("开启"));
@@ -230,6 +232,10 @@ public partial class SettingsPage : UserControl
         WebPortLabel.Text = I18n.Tr("端口");
         WebPasswordLabel.Text = I18n.Tr("访问密码");
         WebPasswordBox.ToolTip = I18n.Tr("留空则不需要密码；手机/电脑浏览器访问时输入此密码");
+        WebAllowExeLabel.Text = I18n.Tr("网页运行程序");
+        WebAllowExeHint.Text = I18n.Tr("允许网页端在这台电脑上启动作品里的 exe（本机运行 / 远程串流），请务必同时设置访问密码");
+        WebAllowExeCombo.Items[0] = I18n.Tr("开启");
+        WebAllowExeCombo.Items[1] = I18n.Tr("关闭");
         // 下拉框选项文案（保持索引语义不变，仅更新显示文本）
         ProxyStatusCombo.Items[0] = I18n.Tr("开启");
         ProxyStatusCombo.Items[1] = I18n.Tr("关闭");
@@ -373,6 +379,7 @@ public partial class SettingsPage : UserControl
         WebEnableCombo.SelectedIndex = AppConfig.WebEnabled ? 0 : 1;
         WebPortBox.Text = AppConfig.WebPort.ToString();
         WebPasswordBox.Text = AppConfig.WebPassword;
+        WebAllowExeCombo.SelectedIndex = AppConfig.WebAllowExe ? 0 : 1;
 
         SsoEnableCombo.SelectedIndex = AppConfig.SsoEnabled ? 0 : 1;
         SsoPortalUrlBox.Text = AppConfig.SsoPortalUrl;
@@ -739,7 +746,7 @@ public partial class SettingsPage : UserControl
             del.Click += (_, _) =>
             {
                 if (!InAppDialog.Confirm(this,
-                        I18n.Format(I18n.Tr("删除密码「{pwd}」？"), ("pwd", value)), I18n.Tr("删除")))
+                        I18n.Format(I18n.Tr("删除密码「{pwd}」？"), ("pwd", value)), I18n.Tr("删除"), danger: true))
                     return;
                 _unzipPwds.RemoveAt(index);
                 SaveUnzipPwds();
@@ -862,6 +869,13 @@ public partial class SettingsPage : UserControl
         WebPortBox.Text = port.ToString();
         AppConfig.Write("web_server", "port", port.ToString());
         ApplyWebServer();
+    }
+
+    private void WebAllowExeCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_loading || WebAllowExeCombo.SelectedIndex < 0)
+            return;
+        AppConfig.WebAllowExe = WebAllowExeCombo.SelectedIndex == 0;
     }
 
     private void WebPasswordBox_LostFocus(object sender, RoutedEventArgs e)
@@ -1203,7 +1217,7 @@ public partial class SettingsPage : UserControl
         var message = I18n.Format(
             I18n.Tr("将删除「{tier}」的模型文件，释放约 {size}。图片翻译会随之停用。是否继续？"),
             ("tier", tier.Name), ("size", TranslateModels.FormatSize(status.HaveBytes)));
-        if (!InAppDialog.Confirm(this, message, I18n.Tr("删除依赖")))
+        if (!InAppDialog.Confirm(this, message, I18n.Tr("删除依赖"), danger: true))
             return;
 
         var freed = TranslateModels.Remove(tier.Id);

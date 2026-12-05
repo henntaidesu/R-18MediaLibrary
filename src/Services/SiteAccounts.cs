@@ -70,6 +70,23 @@ public static class SiteAccounts
             return _cache ??= Load();
     }
 
+    /// <summary>
+    /// 只更新 cookie，且仅当该账号还在、用的还是同一个浏览器资料时（自动维护续 cookie 用）。
+    /// 不能用 <see cref="Save"/>：它是 upsert，维护期间用户退出登录，账号会被原样插回来；
+    /// 同号在维护期间重新登录（换了新资料）时，也会被旧记录的资料名盖掉。返回是否真的更新了。
+    /// </summary>
+    public static bool UpdateCookieIfUnchanged(string site, string userId, string profile, string cookie)
+    {
+        var ok = Db.Execute("""
+            UPDATE "site_accounts" SET "cookie" = @c, "updated" = @t
+            WHERE "site" = @s AND "user_id" = @u AND "profile" = @p
+            """,
+            ("@c", cookie), ("@t", DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss")),
+            ("@s", site), ("@u", userId), ("@p", profile));
+        Invalidate();
+        return ok && Find(site, userId) is { } a && a.Profile == profile && a.Cookie == cookie;
+    }
+
     /// <summary>新增或更新一个账号（按 站点 + 用户号）。</summary>
     public static void Save(SiteAccount account)
     {

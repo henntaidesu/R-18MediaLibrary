@@ -142,6 +142,8 @@ public static class PixivService
             PixivArtwork? art;
             string? error;
             List<PixivPageImage> pages;
+            PixivUgoira ugoira = default;
+            var ugoiraFailed = false;
             try
             {
                 // 两件作品之间歇一下：一件作品要打 2~3 个接口，连着打上千件必然 429
@@ -152,6 +154,15 @@ public static class PixivService
                 pages = [];
                 if (art != null)
                     (pages, error) = await Fetch(() => PixivApi.FetchPagesAsync(illustId), i + 1);
+                // 动图：pages 只给一张静止帧，动画本体是另一个逐帧 zip，两者都要下
+                // （只存静止帧等于把动图存成了插画；只存 zip 则媒体库里连封面都没有）。
+                // ugoira_meta 同样会 429，故也走 Fetch 的冷却重试；仍取不到就不入队这件——
+                // 光下静止帧会被当成整件作品成功，收藏监控的水位线随即越过它，动画就再也补不回来
+                if (art is { IsUgoira: true } && pages.Count > 0)
+                {
+                    (ugoira, error) = await Fetch(() => PixivApi.FetchUgoiraAsync(illustId), i + 1);
+                    ugoiraFailed = !ugoira.Ok;
+                }
             }
             catch (OperationCanceledException)
             {
@@ -159,7 +170,7 @@ public static class PixivService
                 break;
             }
             // 限流重试用尽 / 断网：停在这一件之前，下一轮从这里接着来（不当成「作品下不了」跳过）
-            if (pace != null && (art is null || pages.Count == 0) && PixivApi.IsTransientError(error))
+            if (pace != null && (art is null || pages.Count == 0 || ugoiraFailed) && PixivApi.IsTransientError(error))
             {
                 (processed, aborted) = (i, error);
                 break;
@@ -180,9 +191,13 @@ public static class PixivService
                 continue;
             }
 
-            // 动图：pages 只给一张静止帧，动画本体是另一个逐帧 zip，两者都要下
-            // （只存静止帧等于把动图存成了插画；只存 zip 则媒体库里连封面都没有）
-            var ugoira = art.IsUgoira ? await PixivApi.GetUgoiraAsync(illustId) : default;
+            if (ugoiraFailed)
+            {
+                lastError = $"《{Display(art)}》取不到动图数据：{error ?? "站点无响应"}，未加入队列";
+                Logger.Error($"pixiv {workId} 取不到动图 zip：{error}");
+                continue;
+            }
+
             var tags = BuildTags(art);
 
             // meta_scanned='1'：元数据已从站点接口取到，别让 DL API 的两级元数据补全去动它
@@ -331,12 +346,20 @@ public static class PixivService
     /// <summary>已入库或已在队列中的作品 {作品号: 状态}（搜索结果卡据此标记"已下载/下载中"）。</summary>
     public static Dictionary<string, string> ArtworkStates(IEnumerable<string> illustIds)
     {
+        // 一页 60 件：逐件查是 60 次往返，合成一条 IN (...)（参数化，每批至多 500 个，远低于 SQLite 的参数上限）
         var map = new Dictionary<string, string>();
+        var byWorkId = new Dictionary<string, string>(StringComparer.Ordinal);
         foreach (var id in illustIds)
+            byWorkId.TryAdd(WorkIdOf(id), id);
+        foreach (var chunk in byWorkId.Keys.Chunk(500))
         {
-            if (Db.Scalar("SELECT \"state\" FROM \"works\" WHERE \"work_id\" = @w",
-                    ("@w", WorkIdOf(id))) is string state && state.Length > 0)
-                map[id] = state;
+            var names = chunk.Select((_, i) => "@w" + i).ToArray();
+            var rows = Db.Select(
+                $"SELECT \"work_id\", \"state\" FROM \"works\" WHERE \"work_id\" IN ({string.Join(", ", names)})",
+                chunk.Select((w, i) => (names[i], (object?)w)).ToArray());
+            foreach (var r in rows ?? [])
+                if (r[0] is string w && r[1] is string state && state.Length > 0 && byWorkId.TryGetValue(w, out var id))
+                    map[id] = state;
         }
         return map;
     }

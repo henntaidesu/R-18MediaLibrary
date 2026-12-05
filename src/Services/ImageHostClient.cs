@@ -38,6 +38,8 @@ public static class ImageHostClient
         AutomaticDecompression = DecompressionMethods.All,
     })
     {
+        // 整体超时放宽给上传大图；取卡片缩略图另由 ThumbnailCache 逐请求限 4 秒并带熔断，
+        // 不能把这里调短——迁移上传会被一起掐断
         Timeout = TimeSpan.FromSeconds(100),
     };
 

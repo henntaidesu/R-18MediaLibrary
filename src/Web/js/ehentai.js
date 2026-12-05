@@ -42,6 +42,11 @@ function ehResetState() {
 
 function ehShowPane(level) {
   ehLevel = level;
+  // 离开详情就别再为看不见的缩略图 / 下一页发请求（同 fbShowPane）
+  if (level !== 'detail' && ehDetail) {
+    if (ehDetail.io) { ehDetail.io.disconnect(); ehDetail.io = null; }
+    if (ehDetail.thumbIo) ehDetail.thumbIo.disconnect();
+  }
   $('ehListPane').style.display = level === 'results' ? '' : 'none';
   $('ehDetailPane').style.display = level === 'detail' ? '' : 'none';
   ehUpdateBackBtn();
@@ -113,9 +118,12 @@ async function ehFetch(gen, next) {
   q.set('q', ehKeyword);
   if (next) q.set('next', next);
   let d;
-  try { d = await api('/api/eh/search?' + q); } catch (e) { return null; }
+  try { d = await api('/api/eh/search?' + q); }
+  catch (e) { if (gen === ehGen && !next && e.message !== 'unauth') showLoadFailed($('ehListPane')); return null; }
   if (gen !== ehGen) return null;
   if (d.error) {
+    // 首页出错整页换成提示；后续页出错就停在已加载的部分，不把网格冲掉
+    if (next) { if (ehPaging) ehPaging.hasMore = false; ehUpdateCount(); return []; }
     const pane = $('ehListPane');
     pane.innerHTML = ''; pane.appendChild(el('div', 'empty', d.error));
     return null;
@@ -129,18 +137,19 @@ async function ehFetch(gen, next) {
 
 // 下拉到底自动加载下一页（站点是游标翻页，带上一页返回的 next）
 function ehSetupPaging(gen, grid, box) {
-  if (!ehPaging || !ehPaging.hasMore) return;
+  const pg = ehPaging;
+  if (!pg || !pg.hasMore) return;
   const sentinel = el('div'); sentinel.style.height = '1px'; box.appendChild(sentinel);
-  ehPaging.io = new IntersectionObserver(async es => {
-    if (!es[0].isIntersecting || ehPaging.loading || !ehPaging.hasMore) return;
-    ehPaging.loading = true;
-    const more = await ehFetch(gen, ehPaging.next);
+  pg.io = pagedObserver(sentinel, async () => {
+    if (pg.loading || !pg.hasMore) return;
+    pg.loading = true;
+    const more = await ehFetch(gen, pg.next);
+    pg.loading = false;
     if (gen !== ehGen) return;
-    if (more && more.length) ehAppend(grid, more);
-    ehPaging.loading = false;
-    if (!ehPaging.hasMore) { ehPaging.io.disconnect(); sentinel.remove(); }
-  }, { rootMargin: '0px' });
-  ehPaging.io.observe(sentinel);
+    if (!more) return false;   // 这页没取到：隔一会儿再试
+    if (more.length) ehAppend(grid, more);
+    if (!pg.hasMore) sentinel.remove();
+  }, () => gen === ehGen && pg.hasMore);
 }
 
 function ehAppend(grid, items) {
@@ -157,6 +166,7 @@ function ehMakeCard(g) {
   const key = ehKey(g);
   const picked = ehSel.has(key);
   const c = el('div', 'card mk' + (done || busy ? ' dim' : '') + (picked ? ' picked' : ''));
+  c.dataset.id = key;
 
   const cov = el('div', 'cover');
   if (g.cover) { const img = el('img'); img.loading = 'lazy'; img.src = ehImg(g.cover); cov.appendChild(img); }
@@ -172,7 +182,7 @@ function ehMakeCard(g) {
     const st = el('button', null, done ? '已下载' : g.state); st.disabled = true;
     acts.appendChild(st);
   } else {
-    const selBtn = el('button', picked ? 'primary' : null, picked ? '已选' : '选择');
+    const selBtn = el('button', picked ? 'primary' : null, picked ? '已选' : '选择'); selBtn.dataset.role = 'pick';
     selBtn.onclick = (ev) => { ev.stopPropagation(); ehTogglePick(key, c, selBtn); };
     const dlBtn = el('button', 'primary', '下载');
     dlBtn.title = '只下载这一本';
@@ -199,15 +209,14 @@ const ehSelectable = (g) => g.state !== '已品悦' && g.state !== '下载中' &
 function ehSelectAll(on) {
   ehSel = new Set();
   if (on) ehItems.forEach(g => { if (ehSelectable(g)) ehSel.add(ehKey(g)); });
-  ehRedrawGrid();
+  // 就地改选中描边与卡内按钮文案，不整格重建
+  cardMap($('ehGrid')).forEach((c, key) => {
+    const on2 = ehSel.has(key);
+    c.classList.toggle('picked', on2);
+    const b = c.querySelector('[data-role=pick]');
+    if (b) { b.textContent = on2 ? '已选' : '选择'; b.classList.toggle('primary', on2); }
+  });
   ehUpdateSelInfo();
-}
-
-function ehRedrawGrid() {
-  const grid = $('ehGrid');
-  if (!grid) return;
-  grid.innerHTML = '';
-  ehAppend(grid, ehItems);
 }
 
 function ehUpdateSelInfo() {
@@ -242,7 +251,8 @@ async function ehOpenGallery(g) {
                io: null, thumbIo: null, urls: [] };
 
   let d;
-  try { d = await api(`/api/eh/gallery?gid=${g.gid}&token=${enc(g.token)}&p=0`); } catch (e) { return; }
+  try { d = await api(`/api/eh/gallery?gid=${g.gid}&token=${enc(g.token)}&p=0`); }
+  catch (e) { if (gen === ehDetailGen && ehLevel === 'detail' && e.message !== 'unauth') showLoadFailed(box); return; }
   if (gen !== ehDetailGen || ehLevel !== 'detail') return;
   box.innerHTML = '';
   if (d.error) { box.appendChild(el('div', 'empty', d.error)); return; }
@@ -373,26 +383,25 @@ function ehAppendThumbs(grid, images) {
 
 // 下拉到底自动加载下一列表页（每页 20 张）
 function ehSetupDetailPaging(gen, grid, sentinel) {
-  if (ehDetail.io) ehDetail.io.disconnect();
-  if (!ehDetail.hasMore) { sentinel.textContent = ''; return; }
-  ehDetail.io = new IntersectionObserver(async es => {
-    if (!es[0].isIntersecting || ehDetail.loading || !ehDetail.hasMore) return;
-    ehDetail.loading = true;
+  const dt = ehDetail;
+  if (dt.io) dt.io.disconnect();
+  if (!dt.hasMore) { sentinel.textContent = ''; return; }
+  dt.io = pagedObserver(sentinel, async () => {
+    if (dt.loading || !dt.hasMore) return;
+    dt.loading = true;
     sentinel.innerHTML = '<span class="spin"></span> 正在加载更多…';
     let d;
     try {
-      d = await api(`/api/eh/gallery?gid=${ehDetail.gid}&token=${enc(ehDetail.token)}&p=${ehDetail.p + 1}`);
-    } catch (e) { ehDetail.loading = false; sentinel.textContent = ''; return; }
+      d = await api(`/api/eh/gallery?gid=${dt.gid}&token=${enc(dt.token)}&p=${dt.p + 1}`);
+    } catch (e) { dt.loading = false; sentinel.textContent = ''; return false; }
+    dt.loading = false;
     if (gen !== ehDetailGen || ehLevel !== 'detail') return;
-    if (d.error) { sentinel.textContent = d.error; ehDetail.hasMore = false; ehDetail.io.disconnect(); return; }
-    ehDetail.p += 1;
-    ehDetail.hasMore = !!d.hasMore;
+    if (d.error) { sentinel.textContent = d.error; dt.hasMore = false; return; }
+    dt.p += 1;
+    dt.hasMore = !!d.hasMore;
     ehAppendThumbs(grid, d.images || []);
-    ehDetail.loading = false;
     sentinel.textContent = '';
-    if (!ehDetail.hasMore) { ehDetail.io.disconnect(); }
-  }, { rootMargin: '400px' });
-  ehDetail.io.observe(sentinel);
+  }, () => gen === ehDetailGen && ehLevel === 'detail' && ehDetail === dt && dt.hasMore);
 }
 
 // ---------- 下载 ----------
@@ -408,7 +417,8 @@ function ehDownloadOne(key, btn) {
 }
 
 // 选媒体库 → 入队 → 提示 → 就地把入队成功的画廊转为「下载中」并取消其选中
-async function ehEnqueue(keys, btn) {
+function ehEnqueue(keys, btn) { return once('ehEnqueue', () => ehEnqueueNow(keys, btn)); }
+async function ehEnqueueNow(keys, btn) {
   if (!keys.length || (btn && btn.disabled)) return;
   let lib = '', folder = '';
   const t = await api('/api/downtargets');
@@ -430,11 +440,14 @@ async function ehEnqueue(keys, btn) {
   if (btn) { btn.textContent = orig; btn.disabled = false; }
   if (!r.ok) { await uiAlert(r.error || '加入下载失败'); return; }
   await uiAlert(`已加入下载：${r.galleries} 本画廊 / ${r.files} 张图片` + (r.skipped ? `，跳过 ${r.skipped} 本` : ''));
+  // 只把入队的那几张卡换成「下载中」的样子，其余卡片不动
+  const cards = cardMap($('ehGrid'));
   keys.forEach(key => {
     const it = ehItems.find(x => ehKey(x) === key);
     if (it) it.state = '下载中';
     ehSel.delete(key);
+    const c = cards.get(key);
+    if (c && it) c.replaceWith(ehMakeCard(it));
   });
-  ehRedrawGrid();
   ehUpdateSelInfo();
 }

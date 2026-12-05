@@ -27,14 +27,45 @@ public class DebridLinkClient : IDisposable
     private static List<string>? _domainCache;
     private static readonly object DomainLock = new();
 
+    private readonly string _key;
+
+    /// <summary>
+    /// 进程内共用的 HttpClient（代理设置变了才换一个）。以前每解析一个分卷就 new 一个 HttpClient + Handler，
+    /// 连接用完即弃、每次都重新 TLS 握手，还会在 TIME_WAIT 里攒一堆端口。Key 改为逐请求带（见 <see cref="Send"/>），
+    /// 设置页「测试」传入的临时 Key 也就不会串到共用的客户端上。
+    /// </summary>
+    private static HttpClient? _shared;
+    private static string _sharedProxy = "";
+    private static readonly object SharedLock = new();
+
+    private static HttpClient Shared()
+    {
+        var (enabled, proxy) = AppConfig.ReadProxy();
+        var sig = enabled ? proxy.Address?.ToString() ?? "" : "";
+        lock (SharedLock)
+        {
+            // 旧客户端不 Dispose：别的线程可能还有请求在途，交给 GC
+            if (_shared == null || sig != _sharedProxy)
+            {
+                _shared = Http.CreateClient(TimeSpan.FromSeconds(30));
+                _sharedProxy = sig;
+            }
+            return _shared;
+        }
+    }
+
     /// <summary>apiKey 为 null 时取配置中的 key；设置页"测试"按钮可传入临时 key。</summary>
     public DebridLinkClient(string? apiKey = null)
     {
-        _client = Http.CreateClient(TimeSpan.FromSeconds(30));
-        var key = apiKey ?? AppConfig.DebridApiKey;
-        if (!string.IsNullOrEmpty(key))
-            _client.DefaultRequestHeaders.Authorization =
-                new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", key);
+        _client = Shared();
+        _key = apiKey ?? AppConfig.DebridApiKey;
+    }
+
+    private Task<HttpResponseMessage> Send(HttpRequestMessage request, CancellationToken ct = default)
+    {
+        if (!string.IsNullOrEmpty(_key))
+            request.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", _key);
+        return _client.SendAsync(request, ct);
     }
 
     private async Task<JsonElement?> RequestAsync(
@@ -43,7 +74,7 @@ public class DebridLinkClient : IDisposable
         using var request = new HttpRequestMessage(method, $"{ApiBase}/{path}");
         if (form != null)
             request.Content = new FormUrlEncodedContent(form);
-        using var response = await _client.SendAsync(request);
+        using var response = await Send(request);
         var text = await response.Content.ReadAsStringAsync();
         using var doc = JsonDocument.Parse(text);
         var root = doc.RootElement;
@@ -104,7 +135,7 @@ public class DebridLinkClient : IDisposable
         {
             Content = new FormUrlEncodedContent(form),
         };
-        using var response = await _client.SendAsync(request, ct);
+        using var response = await Send(request, ct);
         var text = await response.Content.ReadAsStringAsync(ct);
         using var doc = JsonDocument.Parse(text);
         var root = doc.RootElement;
@@ -123,7 +154,8 @@ public class DebridLinkClient : IDisposable
     /// </summary>
     public async Task<(JsonElement? Value, string? Error)> AccountInfosDetailedAsync(CancellationToken ct = default)
     {
-        using var response = await _client.GetAsync($"{ApiBase}/account/infos", ct);
+        using var request = new HttpRequestMessage(HttpMethod.Get, $"{ApiBase}/account/infos");
+        using var response = await Send(request, ct);
         var text = await response.Content.ReadAsStringAsync(ct);
         using var doc = JsonDocument.Parse(text);
         var root = doc.RootElement;
@@ -132,10 +164,18 @@ public class DebridLinkClient : IDisposable
         return (root.TryGetProperty("value", out var value) ? value.Clone() : null, null);
     }
 
-    /// <summary>debrid-link 支持的域名列表（每次运行只请求一次 API，失败用兜底列表）。</summary>
+    /// <summary>当前缓存的是兜底列表（接口没取到），不是 debrid-link 的真实支持列表。</summary>
+    public static bool DomainsAreFallback { get; private set; }
+
+    private static DateTime _fallbackAt;
+
+    /// <summary>
+    /// debrid-link 支持的域名列表。取到真实列表后整个进程只请求这一次；取不到时先用兜底列表，
+    /// 10 分钟后再试——以前兜底列表一缓存就是到进程结束，启动时网络 / 代理还没就绪就一错到底。
+    /// </summary>
     public static async Task<List<string>> SupportedDomainsAsync()
     {
-        if (_domainCache != null)
+        if (_domainCache != null && (!DomainsAreFallback || DateTime.UtcNow - _fallbackAt < TimeSpan.FromMinutes(10)))
             return _domainCache;
         List<string> domains = [];
         try
@@ -149,9 +189,17 @@ public class DebridLinkClient : IDisposable
         }
         lock (DomainLock)
         {
-            _domainCache ??= domains.Count > 0
-                ? domains.ConvertAll(d => d.ToLowerInvariant())
-                : [.. FallbackDomains];
+            if (domains.Count > 0)
+            {
+                _domainCache = domains.ConvertAll(d => d.ToLowerInvariant());
+                DomainsAreFallback = false;
+            }
+            else if (_domainCache == null || DomainsAreFallback)
+            {
+                _domainCache = [.. FallbackDomains];
+                DomainsAreFallback = true;
+                _fallbackAt = DateTime.UtcNow;
+            }
             return _domainCache;
         }
     }
@@ -178,5 +226,6 @@ public class DebridLinkClient : IDisposable
         return false;
     }
 
-    public void Dispose() => _client.Dispose();
+    /// <summary>共用客户端不随实例释放；保留 IDisposable 只为兼容各处的 using 写法。</summary>
+    public void Dispose() { }
 }

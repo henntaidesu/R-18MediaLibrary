@@ -32,8 +32,9 @@
         <!-- 文件叶子节点（按类型隐式套用：目录树里出现 DownloadFileItem 即用此模板） -->
         <!-- 对齐 Web .dfile：文件名（灰、撑满）· 120×8 细进度条 · 速度（右对齐 11.5px）· 状态 · 复制链接（.mini），间距 8；
              失败原因（.ferr）另起一行 12px 红字 -->
+        <!-- 目录树已摊平成一条虚拟化列表（见 DownloadGroupItem.Reflatten），层级缩进由 Indent 给出（每层 16） -->
         <DataTemplate DataType="{x:Type v:DownloadFileItem}">
-            <StackPanel Margin="0,3">
+            <StackPanel Margin="{Binding Indent}">
                 <Grid TextElement.FontSize="12.5">
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="*" MinWidth="80" />
@@ -66,21 +67,18 @@
             </StackPanel>
         </DataTemplate>
 
-        <!-- 文件夹节点：标题行 + 递归子节点（子节点按类型隐式套用上面的文件/文件夹模板） -->
+        <!-- 文件夹节点：只画标题行。子节点不再嵌一个 ItemsControl（嵌套的那层不虚拟化，一个大文件夹就是几百行全量生成），
+             而是摊平在同一条列表里、排在文件夹行后面，收起时从列表里拿掉（DownloadGroupItem.Reflatten） -->
         <DataTemplate DataType="{x:Type v:DownloadFolderItem}">
             <!-- 对齐 Web .dfhead：▾ + 文件夹名（粗体）+「N 项」（灰），12.5px -->
-            <StackPanel Margin="0,3,0,0" TextElement.FontSize="12.5">
-                <StackPanel Orientation="Horizontal">
-                    <ToggleButton IsChecked="{Binding IsExpanded}" Style="{StaticResource ExpandToggle}" />
-                    <TextBlock Text="{Binding Name}" FontWeight="SemiBold"
-                               Foreground="{StaticResource TextBrush}"
-                               VerticalAlignment="Center" Margin="2,0,0,0" />
-                    <TextBlock Text="{Binding Children.Count, StringFormat={}{0} 项}"
-                               Foreground="{StaticResource CaptionBrush}"
-                               VerticalAlignment="Center" Margin="6,0,0,0" />
-                </StackPanel>
-                <ItemsControl ItemsSource="{Binding Children}" Visibility="{Binding ChildrenVisibility}"
-                              Margin="16,0,0,0" />
+            <StackPanel Orientation="Horizontal" Margin="{Binding Indent}" TextElement.FontSize="12.5">
+                <ToggleButton IsChecked="{Binding IsExpanded}" Style="{StaticResource ExpandToggle}" />
+                <TextBlock Text="{Binding Name}" FontWeight="SemiBold"
+                           Foreground="{StaticResource TextBrush}"
+                           VerticalAlignment="Center" Margin="2,0,0,0" />
+                <TextBlock Text="{Binding ItemCount, StringFormat={}{0} 项}"
+                           Foreground="{StaticResource CaptionBrush}"
+                           VerticalAlignment="Center" Margin="6,0,0,0" />
             </StackPanel>
         </DataTemplate>
         <!-- 下载源分区标题（一级折叠，对齐 Web .dlshead）：▸ 源名 · 下载中/等待/失败（着色）· 已完成 n/m · 作品数 · 速度；
@@ -157,15 +155,18 @@
             <!-- Web .dl：padding 10/14、行间距 8 -->
             <Border Style="{StaticResource Card}" Padding="14,10" Margin="32,0,0,8">
                 <StackPanel>
-                    <!-- 父行：列序对齐 Web .drow——▸ · 作品名（撑满）· 进度条 · 状态 · 速度 · 操作，间距 10 -->
+                    <!-- 父行：列序对齐 Web .drow——▸ · 作品名（撑满）· 进度条 · 状态 · 速度 · 操作，间距 10。
+                         除作品名外全是定宽列，各行的进度条/状态才上下对齐。不用 SharedSizeGroup：它要求作用域里
+                         所有已生成的行一起参与测量，与虚拟化相抵。按钮列宽 = 当前列出的作品里按钮最多那一行的宽度
+                         （ActsWidth，由 DownloadPage 量出来统一写入，同 Web 的 dacts-w） -->
                     <Grid>
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="26" />
                             <ColumnDefinition Width="*" />
                             <ColumnDefinition Width="240" />
                             <ColumnDefinition Width="140" />
-                            <ColumnDefinition Width="Auto" MinWidth="90" SharedSizeGroup="DlSpeed" />
-                            <ColumnDefinition Width="Auto" SharedSizeGroup="DlActs" />
+                            <ColumnDefinition Width="100" />
+                            <ColumnDefinition Width="{Binding ActsWidth}" />
                         </Grid.ColumnDefinitions>
                         <ToggleButton IsChecked="{Binding IsExpanded}" Width="16" Height="20"
                                       HorizontalAlignment="Left"
@@ -220,6 +221,8 @@
                             </StackPanel.Resources>
                             <Button Content="{Binding OpenText}" Visibility="{Binding OpenVisibility}"
                                     Click="OpenWork_Click" />
+                            <Button Content="{Binding PageText}" Visibility="{Binding PageVisibility}"
+                                    ToolTip="{Binding PageUrl}" Click="OpenPage_Click" />
                             <Button Content="{Binding DownloadText}"
                                     Visibility="{Binding ResumeVisibility}" Click="DownloadOne_Click" />
                             <Button Content="{Binding StopText}" Visibility="{Binding PauseVisibility}"
@@ -232,23 +235,32 @@
                                     Click="DeleteOne_Click" />
                         </StackPanel>
                     </Grid>
-                    <!-- 子树：作品内目录层级（文件夹/文件递归），最多约 10 行高，超出滚动 -->
-                    <!-- 顶层节点虚拟化：CanContentScroll + VirtualizingStackPanel 只渲染视口内的行 -->
-                    <ScrollViewer Visibility="{Binding ChildrenVisibility}" Margin="22,8,0,0"
-                                  MaxHeight="260" VerticalScrollBarVisibility="Auto"
-                                  CanContentScroll="True">
-                        <!-- 文件/文件夹为异构模板，用 Standard 模式避免回收复用错模板 -->
-                        <ItemsControl ItemsSource="{Binding Nodes}"
-                                      VirtualizingPanel.IsVirtualizing="True"
-                                      VirtualizingPanel.VirtualizationMode="Standard"
-                                      VirtualizingPanel.ScrollUnit="Pixel">
-                            <ItemsControl.ItemsPanel>
-                                <ItemsPanelTemplate>
-                                    <VirtualizingStackPanel />
-                                </ItemsPanelTemplate>
-                            </ItemsControl.ItemsPanel>
-                        </ItemsControl>
-                    </ScrollViewer>
+                    <!-- 子树：作品内目录层级（文件夹/文件摊平成一条列表，见 DownloadGroupItem.Reflatten），
+                         最多 260 高（约 10 行），超出在卡内自己滚动。
+                         虚拟化要求 ScrollViewer 在 ItemsControl 的模板里（ItemsPresenter 的面板才成为它的 IScrollInfo）；
+                         以前把 ItemsControl 塞进一个外置 ScrollViewer，面板拿到的是无限高度，几百个文件全量生成。
+                         这一层有自己的滚动视口，所以不依赖外层列表的虚拟化，展开上千文件的作品也只生成可见的十来行。
+                         文件/文件夹为异构模板，用 Standard 模式避免回收复用错模板 -->
+                    <ItemsControl ItemsSource="{Binding Nodes}" Visibility="{Binding ChildrenVisibility}"
+                                  Margin="22,8,0,0" MaxHeight="260"
+                                  VirtualizingPanel.IsVirtualizing="True"
+                                  VirtualizingPanel.VirtualizationMode="Standard"
+                                  VirtualizingPanel.ScrollUnit="Pixel">
+                        <ItemsControl.Template>
+                            <ControlTemplate TargetType="ItemsControl">
+                                <ScrollViewer CanContentScroll="True" Focusable="False"
+                                              VerticalScrollBarVisibility="Auto"
+                                              HorizontalScrollBarVisibility="Disabled">
+                                    <ItemsPresenter />
+                                </ScrollViewer>
+                            </ControlTemplate>
+                        </ItemsControl.Template>
+                        <ItemsControl.ItemsPanel>
+                            <ItemsPanelTemplate>
+                                <VirtualizingStackPanel />
+                            </ItemsPanelTemplate>
+                        </ItemsControl.ItemsPanel>
+                    </ItemsControl>
                 </StackPanel>
             </Border>
         </DataTemplate>
@@ -289,7 +301,9 @@
                         Click="ReparseAllButton_Click" Content="全部重新解析" />
                 <Button x:Name="ClearNoLinkButton" Grid.Column="3" Margin="8,0,0,0"
                         Click="ClearNoLinkButton_Click" Content="清除无可用连接" />
-                <Button x:Name="ClearAllButton" Grid.Column="4" Margin="8,0,0,0"
+                <Button x:Name="ClearInvalidButton" Grid.Column="4" Margin="8,0,0,0"
+                        Click="ClearInvalidButton_Click" Content="清除无效链接" />
+                <Button x:Name="ClearAllButton" Grid.Column="5" Margin="8,0,0,0"
                         Style="{StaticResource DangerButton}"
                         Click="ClearAllButton_Click" Content="清空列表" />
                 <!-- debrid-link 使用量卡片（Web .usage-card）：靠右，surface2 底 + 描边 + 圆角 10，
@@ -325,20 +339,28 @@
             </TextBlock.Style>
         </TextBlock>
 
-        <!-- 下载列表：下载源分区标题 + （展开时）其下的作品卡，摊平成一条列表（见 DownloadPage.SyncItems），
-             作品卡内再是目录树；虚拟化：仅渲染视口内的行。分区标题与作品卡模板不同，故用 Standard 不回收复用 -->
-        <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto" CanContentScroll="True">
-            <!-- 共享列宽作用域：各作品行的速度/按钮列取同一宽度（对齐 Web 的 dacts-w 变量），进度条与状态才不左右错位 -->
-            <ItemsControl x:Name="GroupList" Grid.IsSharedSizeScope="True"
-                          VirtualizingPanel.IsVirtualizing="True"
-                          VirtualizingPanel.VirtualizationMode="Standard"
-                          VirtualizingPanel.ScrollUnit="Pixel">
-                <ItemsControl.ItemsPanel>
-                    <ItemsPanelTemplate>
-                        <VirtualizingStackPanel />
-                    </ItemsPanelTemplate>
-                </ItemsControl.ItemsPanel>
-            </ItemsControl>
-        </ScrollViewer>
+        <!-- 下载列表：下载源分区标题 + 社团标题 + （展开时）作品卡，摊平成一条列表（见 DownloadPage.SyncList），
+             作品卡内再是目录树。虚拟化：仅生成视口内的行——ScrollViewer 必须放在 ItemsControl 的模板里
+             （外置的 ScrollViewer 的内容是 ItemsControl 而不是 IScrollInfo，面板拿到无限高度，所有行都会生成）。
+             分区标题与作品卡模板不同，故用 Standard 不回收复用；按像素滚动，行高不一也平滑 -->
+        <ItemsControl x:Name="GroupList" Grid.Row="1"
+                      VirtualizingPanel.IsVirtualizing="True"
+                      VirtualizingPanel.VirtualizationMode="Standard"
+                      VirtualizingPanel.ScrollUnit="Pixel">
+            <ItemsControl.Template>
+                <ControlTemplate TargetType="ItemsControl">
+                    <ScrollViewer CanContentScroll="True" Focusable="False"
+                                  VerticalScrollBarVisibility="Auto"
+                                  HorizontalScrollBarVisibility="Disabled">
+                        <ItemsPresenter />
+                    </ScrollViewer>
+                </ControlTemplate>
+            </ItemsControl.Template>
+            <ItemsControl.ItemsPanel>
+                <ItemsPanelTemplate>
+                    <VirtualizingStackPanel />
+                </ItemsPanelTemplate>
+            </ItemsControl.ItemsPanel>
+        </ItemsControl>
     </Grid>
 </UserControl>

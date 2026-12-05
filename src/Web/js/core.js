@@ -43,21 +43,23 @@ function uiModal({ title, message, input, defaultValue, okText = '确定', cance
       box.appendChild(field);
     }
     const btns = el('div', 'modal-btns');
-    if (cancelText) { const c = el('button', 'icon-btn', cancelText); c.onclick = () => done(input ? null : false); btns.appendChild(c); }
+    let cancelBtn = null;
+    if (cancelText) { const c = el('button', 'icon-btn', cancelText); c.onclick = () => done(input ? null : false); btns.appendChild(c); cancelBtn = c; }
     // 第三个选项（如"远程串流 / 在电脑上运行"二选一）：点它 resolve 'alt'
     if (altText) { const a = el('button', 'icon-btn', altText); a.onclick = () => done('alt'); btns.appendChild(a); }
     const ok = el('button', 'icon-btn primary' + (danger ? ' danger' : ''), okText);
     ok.onclick = () => done(input ? field.value : true);
     btns.appendChild(ok); box.appendChild(btns);
-    // Esc 取消 / Enter 确认（有输入框时 Enter 由输入框处理）
+    // Esc 取消 / Enter 确认（有输入框时 Enter 由输入框处理）。危险操作（删除、清空…）Enter 不确认、焦点落在「取消」上：
+    // 连按或按住 Enter 不至于把东西删掉，要确认得实打实点那颗红按钮
     function onKey(e) {
       if (e.key === 'Escape') { e.preventDefault(); done(input ? null : false); }
-      else if (e.key === 'Enter' && !input) { e.preventDefault(); done(true); }
+      else if (e.key === 'Enter' && !input && !danger) { e.preventDefault(); done(true); }
     }
     _modalCancel = () => done(input ? null : false);
     document.addEventListener('keydown', onKey);
     ov.classList.add('show');
-    (field || ok).focus();
+    (field || (danger && cancelBtn) || ok).focus();
   });
 }
 // 卡片式二选一/多选一：每个选项一张卡（样式同媒体库选择器的 .pk-card），点卡即选，不另设确定/取消按钮——
@@ -156,6 +158,14 @@ async function api(path) {
   if (r.status === 401) { showLogin(false); throw new Error('unauth'); }
   return r.json();
 }
+// 防双击：同一个 key 的操作还没跑完（含中途弹出的选库框 / 确认框）时，再点直接忽略。
+// 以前要等选库框关掉、请求发出去才禁用按钮，双击会叠出两层选库框、第一层的结果被覆盖
+const _inflight = new Set();
+async function once(key, fn) {
+  if (_inflight.has(key)) return;
+  _inflight.add(key);
+  try { return await fn(); } finally { _inflight.delete(key); }
+}
 async function apiPost(path, body) {
   const r = await fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body || {}) });
   if (r.status === 401) { showLogin(false); throw new Error('unauth'); }
@@ -177,7 +187,14 @@ function showLogin(initial) {
   // 门户那一路出错时后端 303 回 ?sso_error=...；显示后从地址栏抹掉，免得刷新又弹一次
   const q = new URLSearchParams(location.search);
   if (q.get('sso_error')) {
-    $('loginErr').textContent = '门户登录失败：' + q.get('sso_error');
+    // 只认固定的错误码、显示固定文案：地址栏参数谁都能拼，原样显示等于让别人借本站之口说话
+    const code = q.get('sso_error');
+    const SSO_ERR = {
+      bound: '本程序里的同名用户已绑定另一个门户账号，请联系管理员在桌面端处理',
+      expired: '登录状态已过期，请重新点一次门户登录',
+      'oauth:access_denied': '已在门户取消授权',
+    };
+    $('loginErr').textContent = '门户登录失败：' + (SSO_ERR[code] || (code.startsWith('oauth:') ? '门户返回错误' : '详见服务器日志'));
     q.delete('sso_error');
     const rest = q.toString();
     history.replaceState(null, '', location.pathname + (rest ? '?' + rest : '') + location.hash);
@@ -281,6 +298,17 @@ function syncStickyBars() {
   // --bars-h 就取整叠卡片的下沿（不含下外边距）：已下载表的表头正好贴着卡片底边吸住，
   // 顺带把那道外边距盖上，内容不会从卡片与表头之间的缝里透出来。
   setVar('--bars-h', top + 'px');
+  watchStickySizes(head, all);
+}
+// 顶栏与各条工具栏的高度变化（窄屏换行、显隐、所在面板被 display:none）交给 ResizeObserver：
+// 每次同步后把当前这批元素登记进去，已移出页面的撤掉。登记时它会先回调一次，多同步一帧，值不变不会再写
+const _stickyRO = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(() => scheduleStickyBars()) : null;
+const _stickyWatched = new Set();
+function watchStickySizes(head, bars) {
+  if (!_stickyRO) return;
+  const now = new Set(bars); if (head) now.add(head);
+  now.forEach(e => { if (!_stickyWatched.has(e)) { _stickyRO.observe(e); _stickyWatched.add(e); } });
+  _stickyWatched.forEach(e => { if (!now.has(e)) { _stickyRO.unobserve(e); _stickyWatched.delete(e); } });
 }
 let _stickyRaf = 0;
 function scheduleStickyBars() {
@@ -288,15 +316,27 @@ function scheduleStickyBars() {
   _stickyRaf = requestAnimationFrame(() => { _stickyRaf = 0; syncStickyBars(); });
 }
 window.addEventListener('resize', scheduleStickyBars);
-// 各分区自行重绘内容，这里统一盯住 DOM 变化，省去在每个 render 里逐处调用。
-// 每帧最多重算一次；下载列表每秒重建一次表格也只触发一次。
-new MutationObserver(scheduleStickyBars).observe(document.body,
+// 各分区自行重绘内容，这里统一盯住相关的 DOM 变化，省去在每个 render 里逐处调用；每帧最多重算一次。
+// 只盯两处（以前盯整个 body 连 style/class 一起，进度条、倒计时、图片占位高度每变一次都要重算布局）：
+//   #topbar：按钮显隐 / 标题文字决定顶栏要不要整条收起（顶栏藏着时量不出子元素的尺寸变化，只能看属性）
+//   #content：只认增删了工具栏、或 #content 直接子节点变了（换页 / 换面板）的那几条记录
+// 工具栏与顶栏的高度变化（含显隐）由上面的 ResizeObserver 接手。
+new MutationObserver(scheduleStickyBars).observe($('topbar'),
+  { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['style', 'hidden', 'class'] });
+const _hasBar = n => n.nodeType === 1 && (n.matches('.toolbar') || !!n.querySelector('.toolbar'));
+new MutationObserver(recs => {
+  const content = $('content');
+  if (recs.some(r => r.target === content || Array.prototype.some.call(r.addedNodes, _hasBar) || Array.prototype.some.call(r.removedNodes, _hasBar)))
+    scheduleStickyBars();
+}).observe($('content'), { childList: true, subtree: true });
+// 没有 ResizeObserver 的老浏览器退回原来的做法：盯整个 body
+if (!_stickyRO) new MutationObserver(scheduleStickyBars).observe(document.body,
   { childList: true, subtree: true, attributes: true, attributeFilter: ['style', 'hidden', 'class'] });
 
 function stopTimers() { if (pollTimer) clearInterval(pollTimer); if (usageTimer) clearInterval(usageTimer); pollTimer = usageTimer = null; }
 
 function selectSection(key, noRender) {
-  section = key; stopTimers(); closeVideo(); closeAudio(); closeDrawer();
+  section = key; renderGen++; stopTimers(); closeVideo(); closeAudio(); closeDrawer();   // renderGen++：作废卡片区还在路上的渲染
   if (key === 'download') dlView = 'download';   // 进入分区先归位到下载列表视图，再写基线历史（encodeHash 依赖 dlView）
   const s = SECTIONS.find(x => x.key === key);
   buildTabs();
@@ -437,7 +477,11 @@ window.addEventListener('popstate', () => {
 });
 $('back').onclick = () => history.back();   // 走 popstate，与手势行为一致
 
+// 渲染代际：每次 render / 换分区 +1。各 render*/renderDetail/drawFiles 在 await 之后先比对，
+// 不是当前代就直接收手——否则慢的旧请求后回来，会把旧列表画进新页面、往 #detailActions 追加按钮、重置缩略图队列
+let renderGen = 0;
 async function render() {
+  const gen = ++renderGen;
   const st = stack[stack.length - 1];
   $('back').hidden = stack.length <= 1;
   $('sort').hidden = true;
@@ -460,7 +504,7 @@ async function render() {
     else if (st.view === 'filter') await renderWorks(`/api/filter?col=${enc(st.ctx.col)}&val=${enc(st.ctx.val)}`, st.ctx.label, true);
     else if (st.view === 'detail') await renderDetail(st.ctx);
     else if (st.view === 'files') await renderFiles(st.ctx);
-  } catch (e) { if (e.message !== 'unauth') $('content').appendChild(el('div', 'empty', '加载失败')); }
+  } catch (e) { if (e.message !== 'unauth' && gen === renderGen) $('content').appendChild(el('div', 'empty', '加载失败')); }
 }
 
 function setSort(options, current, onChange) {
@@ -539,9 +583,11 @@ function makeWorkCard(w) {
   if (w.cover) {
     const img = el('img'); img.loading = 'lazy';
     const local = `/api/cover?id=${enc(w.id)}&thumb=1`;
-    // 图床接管该封面时直取图床（不经本服务、不读本机 HDD）；图床取不到再回退本地
+    // 图床接管该封面时直取图床（不经本服务、不读本机 HDD）；图床取不到再回退本地。
+    // 服务端列卡片时不再逐张检查封面文件在不在（只看有没有封面路径），本地也取不到就把 img 撤掉，留卡片的占位底色
     img.src = w.coverUrl || local;
-    if (w.coverUrl) img.onerror = () => { img.onerror = null; img.src = local; };
+    const drop = () => { img.onerror = null; img.remove(); };
+    img.onerror = w.coverUrl ? () => { img.onerror = drop; img.src = local; } : drop;
     cov.appendChild(img);
   }
   cov.appendChild(el('div', 'badge rj', w.id));
@@ -585,6 +631,51 @@ function lazyGridFill(grid, items, makeFn) {
   }, { rootMargin: '0px' });
   _cardIO.observe(sentinel);
 }
+// 按页的无限滚动（作品搜索各来源共用）：哨兵进入视口（提前 800px）即调 loadFn 取下一页。
+// IntersectionObserver 只在相交状态「变化」时回调——取完一页哨兵仍在视口里、或这页没取到，都不会再回调，
+// 翻页就此卡死。所以每次取完都 unobserve→observe（同 lazyGridFill 的做法）重新触发一次判断：
+// 还有下一页就继续；loadFn 返回 false（取失败）则隔 5 秒再试，免得对着出错的服务器连发。返回 IO，调用方照旧 disconnect。
+function pagedObserver(sentinel, loadFn, hasMoreFn) {
+  let busy = false, timer = 0;
+  const io = new IntersectionObserver(async es => {
+    if (busy || !es.some(e => e.isIntersecting)) return;
+    busy = true;
+    let ok = true;
+    try { ok = (await loadFn()) !== false; } catch (e) { ok = false; }
+    busy = false;
+    if (!sentinel.isConnected || !hasMoreFn()) { io.disconnect(); return; }
+    io.unobserve(sentinel);
+    clearTimeout(timer);
+    // 成功也稍等一下再重新观察：loadFn 可能因别处正在取同一页而直接返回，立即重观察会逐帧空转
+    timer = setTimeout(() => { if (sentinel.isConnected && hasMoreFn()) io.observe(sentinel); }, ok ? 200 : 5000);
+  }, { rootMargin: '800px 0px' });
+  const disconnect = io.disconnect.bind(io);
+  io.disconnect = () => { clearTimeout(timer); disconnect(); };
+  io.observe(sentinel);
+  return io;
+}
+// 前台轮询：上一轮跑完才排下一轮（setTimeout 链，请求慢时不会一轮叠一轮），页面在后台时只空等、不发请求。
+// fn 返回 false 即停（抛 unauth 也停：登录框已经弹出来了）；wait 为真则首轮也先等 ms。返回一个 stop 函数，调用即停
+function visiblePoll(fn, ms, wait) {
+  let stopped = false, timer = 0;
+  const loop = async () => {
+    timer = 0;
+    if (stopped) return;
+    if (!document.hidden) {
+      let go;
+      try { go = await fn(); } catch (e) { go = e.message !== 'unauth'; }
+      if (go === false) stopped = true;
+      if (stopped) return;
+    }
+    timer = setTimeout(loop, ms);
+  };
+  if (wait) timer = setTimeout(loop, ms); else loop();
+  return () => { stopped = true; clearTimeout(timer); };
+}
+// 网格里带 data-id 的卡片按 id 建表：全选/清空就地改选中态、入队后只换受影响的那几张，不整格重建
+function cardMap(grid) { const m = new Map(); if (grid) for (const c of grid.children) if (c.dataset.id) m.set(c.dataset.id, c); return m; }
+// 首页取失败时把转圈换成提示（各来源共用；host 是放结果的容器）
+function showLoadFailed(host) { host.innerHTML = ''; host.appendChild(el('div', 'empty', '加载失败，请重试')); }
 function lazyCards(host, items, makeFn, emptyText) {
   if (_cardIO) { _cardIO.disconnect(); _cardIO = null; }
   host.innerHTML = '';

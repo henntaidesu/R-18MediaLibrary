@@ -183,8 +183,7 @@ public static class PixivApi
         {
             if (proxyKey != _proxyKey)
             {
-                foreach (var c in Clients.Values)
-                    c.Dispose();
+                // 只丢引用、不 Dispose：别的线程可能正拿着旧客户端取图/取接口，Dispose 会让那些请求当场失败
                 Clients.Clear();
                 _proxyKey = proxyKey;
             }
@@ -198,11 +197,7 @@ public static class PixivApi
     public static void Invalidate()
     {
         lock (ClientLock)
-        {
-            foreach (var c in Clients.Values)
-                c.Dispose();
-            Clients.Clear();
-        }
+            Clients.Clear();   // 不 Dispose，理由同 Client()
     }
 
     /// <summary>站点按 Referer 与 cookie 判定访问者，两者都要逐请求带上。</summary>
@@ -671,11 +666,15 @@ public static class PixivApi
     /// 帧延迟只在这个接口里，zip 内没有——单存 zip 就还原不出原本的播放速度，
     /// 所以入库时会把延迟一并写进作品目录下的说明文件。
     /// </summary>
-    public static async Task<PixivUgoira> GetUgoiraAsync(string id)
+    public static async Task<PixivUgoira> GetUgoiraAsync(string id) =>
+        (await FetchUgoiraAsync(id)).Ugoira;
+
+    /// <summary>同 <see cref="GetUgoiraAsync"/>，另带失败原因（批量入队要据此分辨「限流」与「作品没了」）。</summary>
+    public static async Task<(PixivUgoira Ugoira, string? Error)> FetchUgoiraAsync(string id)
     {
-        var (body, _) = await GetBodyAsync($"{Origin}/ajax/illust/{id}/ugoira_meta?lang=zh");
+        var (body, error) = await GetBodyAsync($"{Origin}/ajax/illust/{id}/ugoira_meta?lang=zh");
         if (body is not { } b)
-            return default;
+            return (default, error ?? "站点没有返回动图数据");
         // originalSrc 是原尺寸 zip，src 是 600x600 预览版；下载一律取前者
         var zip = JStr(b, "originalSrc");
         if (zip.Length == 0)
@@ -684,7 +683,9 @@ public static class PixivApi
         if (b.TryGetProperty("frames", out var frames) && frames.ValueKind == JsonValueKind.Array)
             foreach (var frame in frames.EnumerateArray())
                 delays.Add(JInt(frame, "delay"));
-        return new PixivUgoira(zip, delays);
+        return zip.Length == 0
+            ? (default, "站点返回的动图数据里没有 zip 地址")
+            : (new PixivUgoira(zip, delays), null);
     }
 
     // ---------- 小工具 ----------

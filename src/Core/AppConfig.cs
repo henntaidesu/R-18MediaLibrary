@@ -90,7 +90,10 @@ public static class AppConfig
         },
     };
 
-    private static Dictionary<string, Dictionary<string, string>>? _cache;
+    // 读端不加锁（下载 / Web / 监控线程都在高频 Read），所以缓存一旦发布就**不再原地修改**：
+    // Write 复制出新字典改好后整体换引用（写时复制），读端拿到的永远是一份完整、不会再变的快照。
+    // 以前是在锁里直接改内层 Dictionary，并发读写下 Dictionary 可能抛异常、读到错值甚至死循环。
+    private static volatile Dictionary<string, Dictionary<string, string>>? _cache;
     private static readonly object Lock = new();
 
     /// <summary>配置版本戳：每次写入/失效自增。页面据此判断"配置是否变过"，未变则跳过 Reload。</summary>
@@ -103,10 +106,12 @@ public static class AppConfig
     {
         get
         {
-            if (_cache is null)
-                lock (Lock)
-                    _cache ??= Load();
-            return _cache;
+            // 取到局部变量再判：Invalidate 可能在判断与返回之间把它置空
+            var cache = _cache;
+            if (cache is not null)
+                return cache;
+            lock (Lock)
+                return _cache ??= Load();
         }
     }
 
@@ -175,14 +180,19 @@ public static class AppConfig
     {
         section = section.ToLowerInvariant();
         key = key.ToLowerInvariant();
-        Db.Execute(
-            "INSERT OR REPLACE INTO \"conf\" (\"section\", \"key\", \"value\") VALUES (@s, @k, @v)",
-            ("@s", section), ("@k", key), ("@v", value));
+        // 库没写进去就不改缓存：否则界面显示已保存，重启后却是旧值
+        if (!Db.Execute(
+                "INSERT OR REPLACE INTO \"conf\" (\"section\", \"key\", \"value\") VALUES (@s, @k, @v)",
+                ("@s", section), ("@k", key), ("@v", value)))
+            return;
         lock (Lock)
         {
-            if (!Cache.TryGetValue(section, out var dict))
-                Cache[section] = dict = new Dictionary<string, string>();
-            dict[key] = value;
+            var current = Cache;
+            var next = new Dictionary<string, Dictionary<string, string>>(current);
+            next[section] = current.TryGetValue(section, out var old)
+                ? new Dictionary<string, string>(old) { [key] = value }
+                : new Dictionary<string, string> { [key] = value };
+            _cache = next;
             if (section == "loglevel" && key == "level")
                 LogLevelCached = value;
             Version++;   // 通知各页"配置已变更"，下次可见时才 Reload
@@ -282,6 +292,16 @@ public static class AppConfig
     /// <summary>外部访问密码；为空表示不鉴权。</summary>
     public static string WebPassword => Read("web_server", "password", "") ?? "";
 
+    /// <summary>
+    /// 是否允许 Web 端在本机运行作品里的程序（本机运行 / 远程串流）。默认关：这等于把「在这台电脑上执行程序」
+    /// 交给能登录 Web 端的人，只能在桌面端打开（Web 设置页不可写）。
+    /// </summary>
+    public static bool WebAllowExe
+    {
+        get => Read("web_server", "allow_exe") == "True";
+        set => Write("web_server", "allow_exe", value ? "True" : "False");
+    }
+
     // ---------- 门户单点登录（Portal 当 OIDC 提供方，Services/PortalSso）----------
 
     /// <summary>外部访问是否接入门户单点登录。开着时 Web 端一律要登录（不论访问密码是否为空）。</summary>
@@ -310,6 +330,8 @@ public static class AppConfig
     /// Web 端登录会话的签名密钥，首次用到时随机生成并落库。不做成设置项：让人填多半会被填成弱口令；
     /// 换掉它等于让所有已登录的浏览器下线。
     /// </summary>
+    private static readonly object SecretLock = new();
+
     public static string SsoSessionSecret
     {
         get
@@ -317,9 +339,16 @@ public static class AppConfig
             var key = Read("sso", "session_secret", "") ?? "";
             if (key.Length >= 32)
                 return key;
-            key = Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32));
-            Write("sso", "session_secret", key);
-            return key;
+            // 首次生成要串行：两个请求同时进来各生成一个、后写的覆盖先写的，先登录的人会立刻掉线
+            lock (SecretLock)
+            {
+                key = Read("sso", "session_secret", "") ?? "";
+                if (key.Length >= 32)
+                    return key;
+                key = Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32));
+                Write("sso", "session_secret", key);
+                return key;
+            }
         }
     }
 

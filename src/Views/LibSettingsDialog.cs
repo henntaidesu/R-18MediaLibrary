@@ -206,7 +206,14 @@ public sealed class LibSettingsDialog
         var edit = new Button { Content = I18n.Tr("编辑"), Style = Res<Style>("MiniButton") };
         edit.Click += (_, _) => EditFolder(folder);
         var rm = new Button { Content = I18n.Tr("移除"), Style = Res<Style>("MiniDangerButton"), Margin = new Thickness(6, 0, 0, 0) };
-        rm.Click += (_, _) => UpdateLib(l => l.Folders.Remove(folder));
+        rm.Click += (_, _) =>
+        {
+            if (InAppDialog.Confirm(_owner,
+                    I18n.Format(I18n.Tr("从媒体库移除文件夹？\n{folder}\n\n只是不再把它算进这个媒体库，盘上的文件不会删除。"),
+                        ("folder", folder)),
+                    I18n.Tr("移除"), danger: true))
+                UpdateLib(l => l.Folders.Remove(folder));
+        };
         var acts = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right };
         acts.Children.Add(edit);
         acts.Children.Add(rm);
@@ -307,7 +314,7 @@ public sealed class LibSettingsDialog
     {
         if (!InAppDialog.Confirm(_owner,
                 I18n.Format(I18n.Tr("确定删除媒体库\"{name}\"吗？\n不会删除本地文件，已导入的作品记录保留。"), ("name", _name)),
-                I18n.Tr("删除媒体库")))
+                I18n.Tr("删除媒体库"), danger: true))
             return;
         var libs = AppConfig.ReadMediaLibs();
         if (libs.RemoveAll(l => l.Name == _name) > 0)

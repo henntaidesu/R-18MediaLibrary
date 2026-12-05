@@ -115,38 +115,81 @@ public class WatchPage : UserControl
         _ => FanboxWatchService.State(),
     };
 
-    private string CurrentSummary() => _tab switch
-    {
-        TabPixiv => PixivWatchService.IdleSummary(),
-        TabDlsite => DlsiteWatchService.IdleSummary(),
-        _ => FanboxWatchService.IdleSummary(),
-    };
+    /// <summary>
+    /// 一次刷新要用的数据：在后台线程查一次库，工具栏（有无监控）、概况文案、卡片列表共用——
+    /// 以前同一次刷新里 All() 要查三遍，DLsite 卡还逐张查待资源数，全在 UI 线程上。
+    /// </summary>
+    private sealed record Snapshot(
+        List<FanboxWatch> Fanbox, List<PixivWatch> Pixiv, List<SiteAccount> PixivAccounts,
+        List<DlsiteWatch> Dlsite, Dictionary<string, int> Pending, string Summary);
 
-    /// <summary>重建工具栏与卡片（每次进页、切二级页、以及检查结束时调一次）。</summary>
-    public void Refresh()
+    private static Snapshot LoadSnapshot(string tab)
     {
+        switch (tab)
+        {
+            case TabPixiv:
+            {
+                var all = PixivWatchService.All();
+                return new Snapshot([], all, SiteAccounts.List(AccountService.Pixiv), [], new Dictionary<string, int>(),
+                    PixivWatchService.IdleSummary(all));
+            }
+            case TabDlsite:
+            {
+                var all = DlsiteWatchService.All();
+                return new Snapshot([], [], [], all, DlsiteWatchService.PendingCounts(),
+                    DlsiteWatchService.IdleSummary(all));
+            }
+            default:
+            {
+                var all = FanboxWatchService.All();
+                return new Snapshot(all, [], [], [], new Dictionary<string, int>(), FanboxWatchService.IdleSummary(all));
+            }
+        }
+    }
+
+    /// <summary>刷新的代际：后台查库期间又刷新了（切二级页、点按钮）就丢掉旧的那份结果。</summary>
+    private int _refreshGen;
+
+    /// <summary>重建工具栏与卡片（每次进页、切二级页、以及检查结束时调一次）。数据在后台线程查好再画。</summary>
+    public async void Refresh()
+    {
+        var gen = ++_refreshGen;
+        var tab = _tab;
+        Snapshot snap;
+        try
+        {
+            snap = await Task.Run(() => LoadSnapshot(tab));
+        }
+        catch (Exception e)
+        {
+            Logger.Error(e, "作品监控页读取");
+            return;
+        }
+        if (gen != _refreshGen || tab != _tab)
+            return;
+
         _filling = true;
         _barCard.Child = _tab switch
         {
-            TabPixiv => BuildPixivBar(),
-            TabDlsite => WithDlsiteAddRow(),
-            _ => BuildFanboxBar(),
+            TabPixiv => BuildPixivBar(snap.Pixiv.Count > 0),
+            TabDlsite => WithDlsiteAddRow(snap.Dlsite.Count > 0),
+            _ => BuildFanboxBar(snap.Fanbox.Count > 0),
         };
         _filling = false;
 
         var (busy, status) = CurrentState();
         _statusBlock.Text = busy
             ? "⏳ " + (status.Length > 0 ? status : I18n.Tr("正在检查…"))
-            : CurrentSummary();
+            : snap.Summary;
 
         _cardsPanel.Children.Clear();
         _grid = null;
         if (IsPixiv)
-            FillPixivCards();
+            FillPixivCards(snap);
         else if (_tab == TabDlsite)
-            FillDlsiteCards();
+            FillDlsiteCards(snap);
         else
-            FillFanboxCards();
+            FillFanboxCards(snap);
 
         if (busy)
             StartTimer();
@@ -183,7 +226,7 @@ public class WatchPage : UserControl
         return dock;
     }
 
-    private DockPanel BuildFanboxBar()
+    private DockPanel BuildFanboxBar(bool any)
     {
         var bar = new StackPanel { Orientation = Orientation.Horizontal };
         bar.Children.Add(SwitchButton(AppConfig.FanboxWatchEnabled, () =>
@@ -192,13 +235,13 @@ public class WatchPage : UserControl
             if (AppConfig.FanboxWatchEnabled)
                 FanboxWatchService.Kick();
         }));
-        bar.Children.Add(CheckAllButton(FanboxWatchService.All().Count > 0, () => FanboxWatchService.CheckAllAsync()));
+        bar.Children.Add(CheckAllButton(any, () => FanboxWatchService.CheckAllAsync()));
         bar.Children.Add(Caption(I18n.Tr("默认间隔")));
         bar.Children.Add(IntervalBox(AppConfig.FanboxWatchInterval, m => AppConfig.FanboxWatchInterval = m));
         return WrapBar(bar, "12");
     }
 
-    private DockPanel BuildPixivBar()
+    private DockPanel BuildPixivBar(bool any)
     {
         var bar = new StackPanel { Orientation = Orientation.Horizontal };
         bar.Children.Add(SwitchButton(AppConfig.PixivWatchEnabled, () =>
@@ -207,7 +250,7 @@ public class WatchPage : UserControl
             if (AppConfig.PixivWatchEnabled)
                 PixivWatchService.Kick();
         }));
-        bar.Children.Add(CheckAllButton(PixivWatchService.All().Count > 0, () => PixivWatchService.CheckAllAsync()));
+        bar.Children.Add(CheckAllButton(any, () => PixivWatchService.CheckAllAsync()));
         bar.Children.Add(Caption(I18n.Tr("默认间隔")));
         bar.Children.Add(IntervalBox(AppConfig.PixivWatchInterval, m => AppConfig.PixivWatchInterval = m));
         bar.Children.Add(Caption(I18n.Tr("入队间隔")));
@@ -237,7 +280,7 @@ public class WatchPage : UserControl
         return WrapBar(bar, "12.2");
     }
 
-    private DockPanel BuildDlsiteBar()
+    private DockPanel BuildDlsiteBar(bool any)
     {
         var bar = new StackPanel { Orientation = Orientation.Horizontal };
         bar.Children.Add(SwitchButton(AppConfig.DlsiteWatchEnabled, () =>
@@ -246,17 +289,17 @@ public class WatchPage : UserControl
             if (AppConfig.DlsiteWatchEnabled)
                 DlsiteWatchService.Kick();
         }));
-        bar.Children.Add(CheckAllButton(DlsiteWatchService.All().Count > 0, () => DlsiteWatchService.CheckAllAsync()));
+        bar.Children.Add(CheckAllButton(any, () => DlsiteWatchService.CheckAllAsync()));
         bar.Children.Add(Caption(I18n.Tr("默认间隔")));
         bar.Children.Add(IntervalBox(AppConfig.DlsiteWatchInterval, m => AppConfig.DlsiteWatchInterval = m));
         return WrapBar(bar, "12.3");
     }
 
     /// <summary>DLsite 工具栏 + 其下的「添加监控」行（对齐 Web dlWatchRefresh 的 addBar）。</summary>
-    private UIElement WithDlsiteAddRow()
+    private UIElement WithDlsiteAddRow(bool any)
     {
         var panel = new StackPanel();
-        panel.Children.Add(BuildDlsiteBar());
+        panel.Children.Add(BuildDlsiteBar(any));
 
         // 社团号 / 社团链接 / DLsite 列表页链接（搜索、排行、分类等）；连现有作品一起下是可选的
         var row = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 8, 0, 0) };
@@ -338,9 +381,9 @@ public class WatchPage : UserControl
 
     // ---------- FANBOX：作家监控 ----------
 
-    private void FillFanboxCards()
+    private void FillFanboxCards(Snapshot snap)
     {
-        var watches = FanboxWatchService.All();
+        var watches = snap.Fanbox;
         if (watches.Count == 0)
         {
             _cardsPanel.Children.Add(EmptyText(
@@ -378,7 +421,7 @@ public class WatchPage : UserControl
             {
                 if (!InAppDialog.Confirm(this,
                         I18n.Format(I18n.Tr("不再监控「{name}」？已经下载的作品不受影响。"), ("name", w.Display)),
-                        I18n.Tr("确认")))
+                        I18n.Tr("确认"), danger: true))
                     return;
                 FanboxWatchService.Remove(w.ArtistId);
                 Refresh();
@@ -387,9 +430,9 @@ public class WatchPage : UserControl
 
     // ---------- DLsite：社团监控 ----------
 
-    private void FillDlsiteCards()
+    private void FillDlsiteCards(Snapshot snap)
     {
-        var watches = DlsiteWatchService.All();
+        var watches = snap.Dlsite;
         if (watches.Count == 0)
         {
             _cardsPanel.Children.Add(EmptyText(
@@ -397,13 +440,12 @@ public class WatchPage : UserControl
             return;
         }
         foreach (var w in watches)
-            AddCard(BuildDlsiteCard(w));
+            AddCard(BuildDlsiteCard(w, snap.Pending.GetValueOrDefault(w.MakerId)));
     }
 
     /// <summary>一个社团一张小卡（对齐 Web dlWatchCard）；还在等论坛资源的新作品数接在上次结果后面。</summary>
-    private Border BuildDlsiteCard(DlsiteWatch w)
+    private Border BuildDlsiteCard(DlsiteWatch w, int pending)
     {
-        var pending = DlsiteWatchService.PendingCount(w.MakerId);
         var result = (w.LastResult.Length > 0 ? w.LastResult : "—") +
                      (pending > 0 ? I18n.Format(I18n.Tr("（待资源 {n} 件）"), ("n", pending)) : "");
         return WatchCard(
@@ -433,7 +475,7 @@ public class WatchPage : UserControl
                 {
                     if (!InAppDialog.Confirm(this,
                             I18n.Format(I18n.Tr("不再监控「{name}」？已经下载的作品不受影响。"), ("name", w.Display)),
-                            I18n.Tr("确认")))
+                            I18n.Tr("确认"), danger: true))
                         return;
                     DlsiteWatchService.Remove(w.MakerId);
                     Refresh();
@@ -443,10 +485,10 @@ public class WatchPage : UserControl
 
     // ---------- Pixiv：收藏监控 ----------
 
-    private void FillPixivCards()
+    private void FillPixivCards(Snapshot snap)
     {
-        var accounts = SiteAccounts.List(AccountService.Pixiv);
-        var watches = PixivWatchService.All();
+        var accounts = snap.PixivAccounts;
+        var watches = snap.Pixiv;
         if (accounts.Count == 0 && watches.Count == 0)
         {
             _cardsPanel.Children.Add(EmptyText(
@@ -496,7 +538,7 @@ public class WatchPage : UserControl
         {
             if (!InAppDialog.Confirm(this,
                     I18n.Format(I18n.Tr("不再监控「{name}」的收藏？已经下载的作品不受影响。"), ("name", w.Display)),
-                    I18n.Tr("确认")))
+                    I18n.Tr("确认"), danger: true))
                 return;
             PixivWatchService.Remove(w.UserId);
             Refresh();
@@ -789,11 +831,12 @@ public class WatchPage : UserControl
             _timer.Tick += (_, _) =>
             {
                 var (busy, status) = CurrentState();
-                _statusBlock.Text = busy
-                    ? "⏳ " + (status.Length > 0 ? status : I18n.Tr("正在检查…"))
-                    : CurrentSummary();
-                // 检查结束才整表重绘：每 1.5 秒重建一次会把用户正在操作的下拉框踢掉
-                if (!busy)
+                // 检查结束才整表重绘（概况文案也由 Refresh 一并查好写上）：每 1.5 秒重建一次会把用户正在操作的下拉框踢掉
+                if (busy)
+                {
+                    _statusBlock.Text = "⏳ " + (status.Length > 0 ? status : I18n.Tr("正在检查…"));
+                }
+                else
                 {
                     StopTimer();
                     Refresh();

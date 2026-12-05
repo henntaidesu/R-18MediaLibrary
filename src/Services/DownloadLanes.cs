@@ -55,17 +55,28 @@ public static class DownloadLanes
     /// 作品在下载列表里归哪个分区：按作品本身的站点，而不是逐个文件——一篇投稿里混着的谷歌网盘文件
     /// 仍随投稿归在 pawchive / FANBOX 下（只有车道是分开的），整篇都是网盘文件时才归到「谷歌网盘」。
     /// </summary>
-    public static string SectionOf(string? source, IEnumerable<string> urls)
+    public static string SectionOf(string? source, IEnumerable<string> urls) =>
+        SectionOfLanes(source, urls.Select(u => LaneOf(source, u)));
+
+    /// <summary>
+    /// 同 <see cref="SectionOf"/>，但直接吃各文件已定好的车道（download_list.lane 列，由 DownloadEngine.FillLanes 补齐），
+    /// 不再逐个 url 跑一遍正则——下载列表快照（<see cref="DownloadListSnapshot"/>）走这条。
+    /// </summary>
+    public static string SectionOfLanes(string? source, IEnumerable<string> lanes)
     {
-        var lanes = urls.Select(u => LaneOf(source, u)).ToList();
-        if (lanes.Count == 0)
-            return LaneOf(source, "");
-        return lanes.FirstOrDefault(l => l != Drive) ?? Drive;
+        string? drive = null;
+        foreach (var lane in lanes)
+        {
+            if (lane != Drive)
+                return lane;
+            drive = lane;
+        }
+        return drive ?? LaneOf(source, "");
     }
 
     /// <summary>
-    /// 领取任务时按车道筛 download_list 的 SQL 条件。fanbox / Fantia 来源会分到不止一条车道
-    /// （谷歌网盘），SQL 只能筛到来源，余下按 url 细分（见 LaneOf 与 <see cref="SplitsByUrl"/>）。
+    /// 按来源筛 download_list 的 SQL 条件（启动恢复时筛论坛源用）。
+    /// 领取任务不用它：领取按 download_list.lane 列筛，该列由 DownloadEngine.FillLanes 按 <see cref="LaneOf"/> 补齐。
     /// </summary>
     internal static string SourceFilter(string lane) => lane switch
     {
@@ -74,7 +85,4 @@ public static class DownloadLanes
         Drive => "\"source\" IN ('fanbox', 'fantia')",
         _ => "\"source\" = '" + lane + "'",   // 车道键即来源名（asmr / ehentai / pixiv / fantia），常量非用户输入
     };
-
-    /// <summary>该车道领取时要不要再按 url 细分（同一来源分在几条车道上）。</summary>
-    internal static bool SplitsByUrl(string lane) => lane is Pawchive or Fanbox or Drive or Fantia;
 }

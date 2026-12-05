@@ -43,19 +43,25 @@ public static class UnzipService
         return result;
     }
 
-    /// <summary>目录下所有非压缩包文件的总字节数，作为解压产出量估算解压进度。</summary>
-    public static long ExtractedSize(string folder)
+    /// <summary>
+    /// 目录下（递归）文件的总字节数，作为解压产出量估算解压进度。
+    /// <paramref name="includeArchives"/> 为 false 时不算压缩包（论坛源解在作品目录里，包本身不是产出）；
+    /// 量就地解压的中转目录时要算上——外层壳包解出来的往往就是一个内层包。
+    /// 进度要减去开始时的基线（调用方负责）：fanbox 作品目录里本来就摊着几百张已下载的图。
+    /// </summary>
+    public static long ExtractedSize(string folder, bool includeArchives = false)
     {
         long total = 0;
         if (!Directory.Exists(folder))
             return 0;
         try
         {
-            foreach (var file in Directory.EnumerateFiles(folder, "*", SearchOption.AllDirectories))
+            // EnumerateFiles 的 FileInfo 版直接带长度（Windows 上取自目录枚举本身），不再逐个文件 stat
+            foreach (var file in new DirectoryInfo(folder).EnumerateFiles("*", SearchOption.AllDirectories))
             {
-                if (ArchiveExts.Contains(Path.GetExtension(file).ToLowerInvariant()))
+                if (!includeArchives && ArchiveExts.Contains(file.Extension.ToLowerInvariant()))
                     continue;
-                try { total += new FileInfo(file).Length; } catch (IOException) { }
+                try { total += file.Length; } catch (IOException) { }
             }
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
@@ -410,6 +416,11 @@ public static class UnzipService
                 var dirs = Directory.GetDirectories(finalPath);
                 if (dirs.Length != 1)
                     break;
+                // 中间层（作品根目录以下）除了这一个子目录还有文件时就停在这一层：
+                // 再往下钻，这些文件（readme、特典 pdf…）会随中间目录被一起删掉
+                if (!string.Equals(finalPath, folderPath, StringComparison.OrdinalIgnoreCase) &&
+                    Directory.EnumerateFiles(finalPath).Any())
+                    break;
                 finalPath = dirs[0];
             }
             if (string.Equals(Path.GetFullPath(finalPath), Path.GetFullPath(folderPath),
@@ -434,7 +445,11 @@ public static class UnzipService
                     MoveEntry(entry, dst);
                 }
             }
-            Directory.Delete(topPath, true);
+            // 兜底：壳目录里理应只剩空目录了；万一还有文件（移动中途失败等），宁可留着壳也不连文件一起删
+            if (Directory.EnumerateFiles(topPath, "*", SearchOption.AllDirectories).Any())
+                Logger.Warning($"{workId} 拍平后壳目录里仍有文件，保留不删: {topPath}");
+            else
+                Directory.Delete(topPath, true);
             foreach (var (tmp, dst) in pending)
                 MoveEntry(tmp, dst);
             Logger.Info($"{workId} 已将最终目录内容移动到根目录");
@@ -457,6 +472,16 @@ public static class UnzipService
     private static readonly Regex NonFirstVolume =
         new(@"\.part0*([2-9]|\d{2,})\.rar$", RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
+    private static readonly Regex VolumeSuffix =
+        new(@"\.part\d+\.rar$", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    /// <summary>
+    /// 同一套分卷的公共键：x.part1.rar / x.part02.rar → x.part.rar（同目录、大小写不敏感）；
+    /// 不是分卷的包就是它自己。用来在解完一套之后只删这一套。
+    /// </summary>
+    private static string VolumeSetKey(string path) =>
+        VolumeSuffix.Replace(Path.GetFullPath(path), ".part.rar").ToLowerInvariant();
+
     /// <summary>包中包最多解多少轮（异常增殖时的兜底，与 <see cref="Unzip"/> 同一量级）。</summary>
     private const int MaxNestedRounds = 20;
 
@@ -464,7 +489,7 @@ public static class UnzipService
     /// 解压中转目录（建在作品目录下）：包里的东西先解到这里，拍平后立刻搬进作品根目录再删掉。
     /// 名字固定，上次中途中断留下的残留下一次能认出来接着收，不会在作品里堆一堆无名目录。
     /// </summary>
-    private const string TempDirName = ".unzip_tmp";
+    internal const string TempDirName = ".unzip_tmp";   // 下载引擎量就地解压进度时只量这个目录
 
     /// <summary>
     /// 就地解压目录里的压缩包（fanbox 投稿的附件常是压缩包，且常带密码）。
@@ -484,7 +509,14 @@ public static class UnzipService
         var tmp = Path.Combine(folderPath, TempDirName);
         var failed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);   // 解不开的包，不再重试
         var moved = DrainTempDir(tmp, folderPath);   // 上次中断留下的半截结果，先收进根目录
+        if (Directory.Exists(tmp))
+        {
+            // 残留没收干净：别往下走，循环里第一步的 DiscardTempDir 会把这些内容递归删掉
+            Logger.Error($"{workId} 上次的解压中转目录未能收进作品根目录，本次跳过就地解压: {tmp}");
+            return false;
+        }
         string? lastSignature = null;
+        var halt = false;   // 中转目录里有搬不走 / 删不掉的东西：整个停下，别让下一轮把它清掉
 
         for (var round = 1; ; round++)
         {
@@ -515,6 +547,15 @@ public static class UnzipService
                     continue;   // 已被上一个包当作分卷一并解掉
                 Logger.Info($"{workId} 解压附件 {Path.GetFileName(archive)}");
                 DiscardTempDir(tmp);   // 上一个包若解到一半失败，残留不能混进这一个包的结果
+                if (Directory.Exists(tmp))
+                {
+                    // 残留删不掉（被占用），就别再往里解了，免得新旧内容混在一起
+                    Logger.Error($"{workId} 解压中转目录无法清空，暂停就地解压: {tmp}");
+                    halt = true;
+                    break;
+                }
+                // SharpCompress 不会替你建目标目录（目录不存在直接抛异常）；Bandizip 会建，建了也无妨
+                Directory.CreateDirectory(tmp);
                 if (!ExtractArchive(archive, tmp))
                 {
                     failed.Add(archive);
@@ -524,6 +565,15 @@ public static class UnzipService
                 MoveToRoot(workId, tmp);   // 包里常再套一层同名目录，拍平
                 FixEncoding(tmp);          // SharpCompress 回退时的 Shift_JIS 乱码
                 moved += DrainTempDir(tmp, folderPath);
+                if (Directory.Exists(tmp))
+                {
+                    // 解压结果没能全部搬进作品根目录：包先留着（下次 DrainTempDir 会先收这批残留），
+                    // 否则下一个包开始前的 DiscardTempDir 会把这些内容删掉，而原包也已删除——两头都没了
+                    Logger.Error($"{workId} 解压结果未能全部移入作品根目录，保留压缩包: {Path.GetFileName(archive)}");
+                    failed.Add(archive);
+                    halt = true;
+                    break;
+                }
                 try
                 {
                     File.Delete(archive);
@@ -533,6 +583,8 @@ public static class UnzipService
                     Logger.Error(e, $"删除压缩包 {archive}");
                 }
             }
+            if (halt)
+                break;
         }
 
         if (moved > 0)
@@ -647,11 +699,16 @@ public static class UnzipService
                     .ToList();
                 if (realArchives.Count > 0)
                 {
-                    if (!ExtractArchive(realArchives[0], folderPath))
+                    // 一轮只解一套：优先挑首卷（不是 .part2+.rar 的），解完只删「这一套」的包与分卷。
+                    // 以前是解第一个、删全部——作品里有两个独立的包（本体 + 特典）时，没解的那个直接被删掉。
+                    // 其余的包留到下一轮（集合变了，不会被判成「无进展」）。
+                    var chosen = realArchives.FirstOrDefault(a => !NonFirstVolume.IsMatch(a)) ?? realArchives[0];
+                    if (!ExtractArchive(chosen, folderPath))
                         return;
                     Thread.Sleep(3000);
+                    var setKey = VolumeSetKey(chosen);
                     // 只删真正的压缩包/分卷，绝不删除解压出来的 exe（作品本体）
-                    foreach (var archive in realArchives)
+                    foreach (var archive in realArchives.Where(a => VolumeSetKey(a) == setKey))
                         try
                         {
                             if (File.Exists(archive))
@@ -702,7 +759,17 @@ public static class UnzipService
     internal static void FinalizeIntoLibrary(string workId, string folderPath)
     {
         // 解压完成后把作品从缓存目录移动到媒体库目标目录，后续都用最终目录
-        folderPath = DownloadEngine.MoveToTargetFolder(workId, folderPath);
+        folderPath = DownloadEngine.MoveToTargetFolder(workId, folderPath, out var moveFailed);
+        if (moveFailed)
+        {
+            // 移动失败（多为网络盘断连）：不能标「已品悦」——那等于宣称作品已在媒体库里，再也不会重试移动。
+            // 保持「已下载」：下载行照样移出列表，下次启动由 DownloadEngine.Run 认出「已下载且目录还在下载缓存里」，
+            // 重新触发收尾、再试一次移动。
+            Db.Execute("UPDATE \"works\" SET \"state\" = '已下载', \"folder\" = @f WHERE \"work_id\" = @w",
+                ("@f", Path.GetFullPath(folderPath)), ("@w", workId));
+            Logger.Warning($"{workId} 未能移入媒体库，保持「已下载」，下次启动时重试");
+            return;
+        }
         // 优先用入队时记录的所属媒体库名；没有时再通过父目录匹配媒体库文件夹
         var libName = DownloadEngine.ReadWorkTargetLib(workId);
         if (libName == null)

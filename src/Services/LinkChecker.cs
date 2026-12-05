@@ -1,4 +1,6 @@
 using System;
+using System.IO;
+using System.Net;
 using System.Net.Http;
 using System.Text;
 using System.Text.Json;
@@ -71,10 +73,12 @@ public static class LinkChecker
     /// 3. 页面 &lt;title&gt; 含 404 / not found / error 等错误词；
     /// 4. 页面正文含明确的"文件不存在"提示语（rapidgator 等返回 200+错误页的网盘）。
     /// 其余视为有效。
+    /// 网络错误 / 超时 / 限流（429）一律算「判断不了」＝有效，与 mega / debrid 两条检测同一口径：
+    /// 代理抖一下就把好链接判死，会让整帖被跳过或被「清除无可用连接」清掉，而真死链到下载时自会失败。
     /// </summary>
     /// <param name="ct">
     /// 用户点击下载后由调用方触发取消：此时应立即中止正在进行的网络请求，而不是等到超时，
-    /// 因此显式区分"用户主动取消"（向上抛出，不判定为失效）与"HttpClient 自身超时"（判定为失效）。
+    /// 因此显式区分"用户主动取消"（向上抛出，不判定为失效）与"HttpClient 自身超时"（判定不了，按有效）。
     /// </param>
     public static async Task<bool> CheckUrlAsync(string url, HttpClient client, CancellationToken ct = default)
     {
@@ -86,19 +90,30 @@ public static class LinkChecker
         Uri? finalUri;
         try
         {
-            using var response = await client.GetAsync(url, ct);
+            // 只等响应头：链接若直接指向文件本体（直链 / 小文件），整段读下来既费流量又可能撞超时
+            using var response = await client.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, ct);
+            if (response.StatusCode == HttpStatusCode.TooManyRequests)
+                return true;   // 限流：判断不了，不误判为失效
             if ((int)response.StatusCode >= 400)
                 return false;
             finalUri = response.RequestMessage?.RequestUri;  // 跟随重定向后的最终地址
-            text = await response.Content.ReadAsStringAsync(ct);
+            // 不是网页（文件本体、JSON 等）：下面那套按页面文案判死链的规则用不上，能拿到 2xx 就算有效
+            var mediaType = response.Content.Headers.ContentType?.MediaType;
+            if (mediaType != null && !mediaType.Contains("html", StringComparison.OrdinalIgnoreCase))
+                return true;
+            text = await ReadHeadAsync(response, ct);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
             throw;  // 用户主动中断校验，不判定为失效
         }
-        catch (Exception e) when (e is HttpRequestException or TaskCanceledException or UriFormatException)
+        catch (UriFormatException)
         {
-            return false;
+            return false;  // 地址本身不合法，确实下不了
+        }
+        catch (Exception e) when (e is HttpRequestException or TaskCanceledException or IOException)
+        {
+            return true;   // 网络错误 / 超时：判断不了，不误判为失效
         }
 
         // 2. 死链跳首页 / 错误页：原链接指向具体文件，最终却落到站点根或错误页
@@ -128,6 +143,34 @@ public static class LinkChecker
             return await VerifyViaDebridAsync(url, ct);
 
         return true;
+    }
+
+    private const int MaxPageBytes = 512 * 1024;
+
+    /// <summary>读网页正文的前 <see cref="MaxPageBytes"/> 字节：死链提示语都在页面前部，没必要整页读完。</summary>
+    private static async Task<string> ReadHeadAsync(HttpResponseMessage response, CancellationToken ct)
+    {
+        await using var stream = await response.Content.ReadAsStreamAsync(ct);
+        var buffer = new byte[MaxPageBytes];
+        var total = 0;
+        while (total < buffer.Length)
+        {
+            var n = await stream.ReadAsync(buffer.AsMemory(total), ct);
+            if (n == 0)
+                break;
+            total += n;
+        }
+        Encoding encoding;
+        try
+        {
+            var charset = response.Content.Headers.ContentType?.CharSet?.Trim('"');
+            encoding = string.IsNullOrEmpty(charset) ? Encoding.UTF8 : Encoding.GetEncoding(charset);
+        }
+        catch (ArgumentException)
+        {
+            encoding = Encoding.UTF8;
+        }
+        return encoding.GetString(buffer, 0, total);
     }
 
     /// <summary>

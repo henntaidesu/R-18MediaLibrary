@@ -1,6 +1,7 @@
 ﻿using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Net;
 using System.Net.Http;
 using System.Text.Json;
 using System.Threading;
@@ -111,22 +112,34 @@ public static class DlsiteMakerIcon
                 return;
 
             Logger.Info($"DLsite 社团头像补齐：{pending.Count} 个社团待查");
-            using var client = Http.CreateClient(TimeSpan.FromSeconds(20));
+            var client = Http.Shared(TimeSpan.FromSeconds(20));
             var found = 0;
+            var checkedCount = 0;
+            var netFails = 0;
             foreach (var makerId in pending)
             {
-                var icon = await FetchAsync(client, makerId);
-                Db.Execute(
-                    "INSERT OR REPLACE INTO \"maker_icon\" (\"maker_id\", \"icon_url\", \"up_time\") " +
-                    "VALUES (@m, @u, @t)",
-                    ("@m", makerId), ("@u", icon),
-                    ("@t", DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss")));
+                var (result, icon) = await FetchAsync(client, makerId);
+                if (result == FetchResult.Failed)
+                {
+                    // 没得到确定答复：不记行，下一轮再查。连续失败多半是断网/被限流，整轮收手，
+                    // 别把剩下几百个社团一个个打过去（还会把对方的限流续期）
+                    if (++netFails >= MaxConsecutiveFailures)
+                    {
+                        Logger.Info($"DLsite 社团头像补齐：连续 {netFails} 次查询失败，本轮中止，下次再补");
+                        break;
+                    }
+                    await Task.Delay(Gap);
+                    continue;
+                }
+                netFails = 0;
+                Store(makerId, icon);
+                checkedCount++;
                 if (icon.Length > 0)
                     found++;
                 await Task.Delay(Gap);
             }
             Invalidate();
-            Logger.Info($"DLsite 社团头像补齐完成：{pending.Count} 个社团，其中 {found} 个有头像");
+            Logger.Info($"DLsite 社团头像补齐完成：查了 {checkedCount}/{pending.Count} 个社团，其中 {found} 个有头像");
             // 头像地址有了，顺带让图床把它们也收进去（未启用图床时是空操作）
             ImageHostService.Kick();
         }
@@ -149,37 +162,58 @@ public static class DlsiteMakerIcon
     {
         if (makerId.Length == 0 || Map().ContainsKey(makerId))
             return;
-        using var client = Http.CreateClient(TimeSpan.FromSeconds(20));
-        var icon = await FetchAsync(client, makerId);
-        Db.Execute(
-            "INSERT OR REPLACE INTO \"maker_icon\" (\"maker_id\", \"icon_url\", \"up_time\") VALUES (@m, @u, @t)",
-            ("@m", makerId), ("@u", icon), ("@t", DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss")));
+        var (result, icon) = await FetchAsync(Http.Shared(TimeSpan.FromSeconds(20)), makerId);
+        if (result == FetchResult.Failed)
+            return;   // 没查成不记行，留给 Kick 下一轮再查
+        Store(makerId, icon);
         Invalidate();
     }
 
-    /// <summary>查一个社团的头像地址；没有 ci-en 账号（404）或解析不出来都返回空串。</summary>
-    private static async Task<string> FetchAsync(HttpClient client, string makerId)
+    private static void Store(string makerId, string icon) =>
+        Db.Execute(
+            "INSERT OR REPLACE INTO \"maker_icon\" (\"maker_id\", \"icon_url\", \"up_time\") VALUES (@m, @u, @t)",
+            ("@m", makerId), ("@u", icon), ("@t", DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss")));
+
+    /// <summary>一轮里连续这么多次查询失败（网络错误/超时/限流/5xx）就收手。</summary>
+    private const int MaxConsecutiveFailures = 5;
+
+    /// <summary>
+    /// 查询结果三态：<see cref="Found"/> 有头像、<see cref="None"/> 确定没有（404 或 200 但无头像）、
+    /// <see cref="Failed"/> 没得到确定答复（网络错误、超时、403/429/5xx）。
+    /// 只有前两种能记进表——把临时失败也记成空串，那个社团就永远不会再查、永远没有头像。
+    /// </summary>
+    private enum FetchResult { Found, None, Failed }
+
+    /// <summary>查一个社团的头像地址（三态见 <see cref="FetchResult"/>）。</summary>
+    private static async Task<(FetchResult, string)> FetchAsync(HttpClient client, string makerId)
     {
         try
         {
             using var resp = await client.GetAsync(string.Format(LookupFormat, makerId));
+            if (resp.StatusCode == HttpStatusCode.NotFound)
+                return (FetchResult.None, "");   // 没有 ci-en 账号，正常情况，不记日志免得刷屏
             if (!resp.IsSuccessStatusCode)
-                return "";   // 404 = 没有 ci-en 账号，正常情况，不记日志免得刷屏
+                return (FetchResult.Failed, "");   // 403/429/5xx：对方此刻不答，不等于没有头像
             var text = await resp.Content.ReadAsStringAsync();
             using var doc = JsonDocument.Parse(text);
             if (doc.RootElement.ValueKind != JsonValueKind.Array)
-                return "";
+                return (FetchResult.None, "");
             foreach (var item in doc.RootElement.EnumerateArray())
             {
                 var icon = DlsiteApi.JStr(item, "icon");
                 if (icon.Length > 0)
-                    return icon;   // 一个社团可能挂多个创作者，取第一个有头像的
+                    return (FetchResult.Found, icon);   // 一个社团可能挂多个创作者，取第一个有头像的
             }
-            return "";
+            return (FetchResult.None, "");
         }
-        catch (Exception e) when (e is HttpRequestException or TaskCanceledException or JsonException)
+        catch (JsonException)
         {
-            return "";
+            // 200 却不是 JSON：多半是 CDN 的错误页/拦截页，当临时失败
+            return (FetchResult.Failed, "");
+        }
+        catch (Exception e) when (e is HttpRequestException or TaskCanceledException)
+        {
+            return (FetchResult.Failed, "");
         }
     }
 }

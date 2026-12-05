@@ -992,7 +992,7 @@ public partial class FanboxSearchView : UserControl
         {
             if (!InAppDialog.Confirm(this,
                     I18n.Format(I18n.Tr("不再监控「{name}」？已经下载的作品不受影响。"), ("name", who)),
-                    I18n.Tr("确认")))
+                    I18n.Tr("确认"), danger: true))
                 return;
             FanboxWatchService.Remove(_artistId);
             _watched = false;

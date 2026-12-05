@@ -216,7 +216,7 @@ public static class PawchiveApi
     private static async Task DownloadCreatorsAsync()
     {
         Logger.Info("正在下载 pawchive 作家索引…");
-        using var client = Http.CreateClient(TimeSpan.FromMinutes(5), UserAgent);
+        var client = Client(TimeSpan.FromMinutes(5));
         using var resp = await client.GetAsync($"{ApiBase}/creators", HttpCompletionOption.ResponseHeadersRead);
         resp.EnsureSuccessStatusCode();
         Directory.CreateDirectory(CacheDir);
@@ -362,7 +362,7 @@ public static class PawchiveApi
         var url = $"https://{Host}/{service}/post/{postId}";
         try
         {
-            using var client = Http.CreateClient(TimeSpan.FromSeconds(30), UserAgent);
+            var client = Client();
             using var resp = await client.GetAsync(url, HttpCompletionOption.ResponseHeadersRead);
             var path = resp.RequestMessage?.RequestUri?.AbsolutePath ?? "";
             var m = System.Text.RegularExpressions.Regex.Match(path, @"/user/([^/]+)/post/");
@@ -534,12 +534,21 @@ public static class PawchiveApi
 
     // ---------- HTTP ----------
 
+    /// <summary>
+    /// pawchive 请求共用的客户端（进程内按超时各缓存一个，代理变了自动换新，勿 Dispose）。
+    /// 必须带中性的 <see cref="UserAgent"/>（DDoS-Guard 见到浏览器 UA 却没有浏览器握手就 403）；
+    /// 站点匿名访问，开 cookie 罐只为留住 DDoS-Guard 下发的放行 cookie，不涉及任何账号。
+    /// 逐请求新建客户端会把本机端口耗尽（详情页逐张取预览、列表逐页翻）。
+    /// </summary>
+    internal static HttpClient Client(TimeSpan? timeout = null) =>
+        Http.Shared(timeout ?? TimeSpan.FromSeconds(30), UserAgent, cookieJar: true);
+
     /// <summary>GET 并返回响应文本；网络错误或非 2xx 返回 null（已记日志）。</summary>
     private static async Task<string?> GetAsync(string url)
     {
         try
         {
-            using var client = Http.CreateClient(TimeSpan.FromSeconds(30), UserAgent);
+            var client = Client();
             using var resp = await client.GetAsync(url);
             if (!resp.IsSuccessStatusCode)
             {

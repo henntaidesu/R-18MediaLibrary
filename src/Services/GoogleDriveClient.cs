@@ -137,41 +137,49 @@ public static class GoogleDriveClient
     /// <summary>
     /// 展开一个共享文件夹，返回其中所有文件（子文件夹会递归进去，只返回文件）。
     /// 站点没有公开的列目录接口，走的是给第三方嵌入用的 embeddedfolderview 页面。
-    /// 取不到内容（文件夹被删/未公开分享）时返回空表。
+    /// 取不到内容（文件夹被删/未公开分享）时返回空表；请求失败（任何一层子文件夹没取到）返回 null——
+    /// 漏掉一个子文件夹的半份清单若当成完整入队，那些文件就再也不会被下载，故整体算失败交给调用方重试。
     /// </summary>
-    public static async Task<List<DriveEntry>> ListFolderFilesAsync(string folderId)
+    public static async Task<List<DriveEntry>?> ListFolderFilesAsync(string folderId)
     {
         var files = new List<DriveEntry>();
         var visited = new HashSet<string>(StringComparer.Ordinal) { folderId };
-        await WalkAsync(folderId, 1);
-        return files;
+        return await WalkAsync(folderId, 1) ? files : null;
 
-        async Task WalkAsync(string id, int depth)
+        // 返回 false = 这一层或更深某层请求失败
+        async Task<bool> WalkAsync(string id, int depth)
         {
             if (files.Count >= MaxFolderFiles)
-                return;
-            foreach (var entry in await ListFolderAsync(id))
+                return true;
+            var entries = await ListFolderAsync(id);
+            if (entries is null)
+            {
+                Logger.Warning($"谷歌网盘文件夹 {id} 列目录失败（所在共享文件夹 {folderId}）");
+                return false;
+            }
+            foreach (var entry in entries)
             {
                 if (files.Count >= MaxFolderFiles)
                 {
                     Logger.Warning($"谷歌网盘文件夹 {folderId} 超过 {MaxFolderFiles} 个文件，只取前面这些");
-                    return;
+                    return true;
                 }
                 if (entry.Kind == DriveLinkKind.File)
                     files.Add(entry);
-                else if (depth < MaxFolderDepth && visited.Add(entry.Id))
-                    await WalkAsync(entry.Id, depth + 1);
+                else if (depth < MaxFolderDepth && visited.Add(entry.Id) && !await WalkAsync(entry.Id, depth + 1))
+                    return false;
             }
+            return true;
         }
     }
 
-    /// <summary>列出一个共享文件夹的直接子项（不递归）。</summary>
-    private static async Task<List<DriveEntry>> ListFolderAsync(string folderId)
+    /// <summary>列出一个共享文件夹的直接子项（不递归）；请求失败返回 null，与「空文件夹」区分。</summary>
+    private static async Task<List<DriveEntry>?> ListFolderAsync(string folderId)
     {
         var entries = new List<DriveEntry>();
         var html = await GetTextAsync($"https://drive.google.com/embeddedfolderview?id={folderId}#list");
         if (html is null)
-            return entries;
+            return null;
         var seen = new HashSet<string>(StringComparer.Ordinal);
         foreach (Match m in FolderEntryPattern.Matches(html))
         {
@@ -328,7 +336,7 @@ public static class GoogleDriveClient
         {
             if (_client != null && _clientKey == key)
                 return _client;
-            _client?.Dispose();
+            // 旧客户端只丢引用、不 Dispose：别的下载线程可能正用它解析直链/拉目录，Dispose 会让那些请求当场失败
             _client = Http.CreateClient(TimeSpan.FromSeconds(60));
             _clientKey = key;
             return _client;

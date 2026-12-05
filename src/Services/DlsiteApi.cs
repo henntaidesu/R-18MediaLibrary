@@ -43,7 +43,7 @@ public static class DlsiteApi
     {
         try
         {
-            using var client = Http.CreateClient(TimeSpan.FromSeconds(15));
+            var client = Http.Shared(TimeSpan.FromSeconds(15));   // 进程共用客户端，勿 Dispose
             var (exact, first) = await SuggestAsync(client, workId);
             if (exact is not null)
                 return exact;
@@ -229,7 +229,7 @@ public static class DlsiteApi
     {
         try
         {
-            using var client = Http.CreateClient(TimeSpan.FromSeconds(20));
+            var client = Http.Shared(TimeSpan.FromSeconds(20));   // 进程共用客户端，勿 Dispose
             // 社团作品列表页（服务端渲染，按 /page/N 翻页）
             var url = page <= 1
                 ? $"https://www.dlsite.com/maniax/circle/profile/=/maker_id/{makerId}.html"
@@ -252,7 +252,7 @@ public static class DlsiteApi
     {
         try
         {
-            using var client = Http.CreateClient(TimeSpan.FromSeconds(20));
+            var client = Http.Shared(TimeSpan.FromSeconds(20));   // 进程共用客户端，勿 Dispose
             var html = await client.GetStringAsync(BuildCatalogPageUrl(searchUrl, page));
             return ParseWorkListHtml(html, page);
         }
@@ -270,7 +270,7 @@ public static class DlsiteApi
     {
         try
         {
-            using var client = Http.CreateClient(TimeSpan.FromSeconds(20));
+            var client = Http.Shared(TimeSpan.FromSeconds(20));   // 进程共用客户端，勿 Dispose
             var html = await client.GetStringAsync(BuildCatalogPageUrl(searchUrl, page));
             return ParseWorkListHtml(html, page);
         }

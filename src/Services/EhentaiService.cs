@@ -101,6 +101,13 @@ public static class EhentaiService
 
             // 图片页清单要现抓：一页画廊页只列 20 张，几百张的本子得翻十几页
             var pages = await EhentaiApi.GetImagePagesAsync(gallery.Ref, gallery.FileCount);
+            if (pages is null)
+            {
+                // 清单有页没取到：半本入队会被当成整本下完入库，缺的页再也补不回来，故整本放弃、让用户稍后重试
+                lastError = $"《{gallery.DisplayTitle}》图片清单没有取全（站点请求失败），请稍后重试";
+                Logger.Error($"E-Hentai {workId} 图片页清单不完整，未入队");
+                continue;
+            }
             if (pages.Count == 0)
             {
                 lastError = $"《{gallery.DisplayTitle}》没有取到任何图片页（站点可能要求登录或已下架）";
@@ -283,13 +290,20 @@ public static class EhentaiService
     /// <summary>已入库或已在队列中的画廊 {gid: 状态}（搜索结果卡据此标记"已下载/下载中"）。</summary>
     public static Dictionary<string, string> GalleryStates(IEnumerable<long> gids)
     {
+        // 一页几十个画廊：逐个查是几十次往返，合成一条 IN (...)（参数化，每批至多 500 个，远低于 SQLite 的参数上限）
         var map = new Dictionary<string, string>();
+        var byWorkId = new Dictionary<string, long>(StringComparer.Ordinal);
         foreach (var gid in gids)
+            byWorkId.TryAdd(WorkIdOf(gid), gid);
+        foreach (var chunk in byWorkId.Keys.Chunk(500))
         {
-            var workId = WorkIdOf(gid);
-            if (Db.Scalar("SELECT \"state\" FROM \"works\" WHERE \"work_id\" = @w",
-                    ("@w", workId)) is string state && state.Length > 0)
-                map[gid.ToString()] = state;
+            var names = chunk.Select((_, i) => "@w" + i).ToArray();
+            var rows = Db.Select(
+                $"SELECT \"work_id\", \"state\" FROM \"works\" WHERE \"work_id\" IN ({string.Join(", ", names)})",
+                chunk.Select((w, i) => (names[i], (object?)w)).ToArray());
+            foreach (var r in rows ?? [])
+                if (r[0] is string w && r[1] is string state && state.Length > 0 && byWorkId.TryGetValue(w, out var gid))
+                    map[gid.ToString()] = state;
         }
         return map;
     }

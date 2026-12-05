@@ -88,8 +88,13 @@ public static class Db
         EnsureTables();
         var conn = new SqliteConnection(ConnString);
         conn.Open();
-        // WAL 是数据库级持久属性、synchronous 由 EnsureTables 建库时设一次即可，
-        // 不再每次开连接重复执行 PRAGMA（每查询固定开销）。
+        // WAL 是数据库级持久属性，设一次即可；synchronous 却是**每个连接**自己的设置，
+        // 连接池里新建的物理连接默认是 FULL（每次提交都 fsync）。WAL 下 NORMAL 已足够安全，每次打开都设一下（微秒级）
+        using (var cmd = conn.CreateCommand())
+        {
+            cmd.CommandText = "PRAGMA synchronous=NORMAL;";
+            cmd.ExecuteNonQuery();
+        }
         return conn;
     }
 
@@ -345,7 +350,9 @@ public static class Db
             // download_list 补加来源与作品内子目录列：
             // source="asmr" 时 url 即直链（跳过 debrid 解析）；sub_path 为该文件在作品内的相对子目录（保留 asmr 目录树）
             // account：pixiv / FANBOX 多账号时，该条是从哪个账号入队的（用户号；SiteAccounts），下载时用它的 cookie
-            foreach (var dlCol in new[] { "source", "sub_path", "account" })
+            // lane：该条归哪条下载车道（DownloadLanes.LaneOf），领取任务时按它筛，不用每次把整个来源读出来再逐行判 url。
+            // 各入队处不写它，由下载引擎的调度线程补齐（DownloadEngine.FillLanes），见 DownloadLanes
+            foreach (var dlCol in new[] { "source", "sub_path", "account", "lane" })
             {
                 if (!dlColumns.Contains(dlCol))
                 {
@@ -401,6 +408,8 @@ public static class Db
                     CREATE INDEX IF NOT EXISTS "idx_work_genres_genre" ON "work_genres" ("genre");
                     CREATE INDEX IF NOT EXISTS "idx_download_list_work_id" ON "download_list" ("work_id");
                     CREATE INDEX IF NOT EXISTS "idx_download_list_status" ON "download_list" ("status");
+                    CREATE INDEX IF NOT EXISTS "idx_download_list_lane" ON "download_list" ("lane", "status");
+                    CREATE INDEX IF NOT EXISTS "idx_download_list_uuid" ON "download_list" ("UUID");
                     CREATE INDEX IF NOT EXISTS "idx_image_host_work" ON "image_host" ("work_id");
                     """;
                 cmd.ExecuteNonQuery();
@@ -502,6 +511,66 @@ public static class Db
         {
             Logger.Error($"数据库操作失败: {e.Message}");
             Logger.Error(sql);
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// 同一条语句按多组参数批量执行，放在一个连接、一个事务里：逐行 <see cref="Execute"/> 每行都要开一次连接、
+    /// 提交一次（入队几百个文件、扫描几千个作品时就是几百几千次提交）。任何一行失败则整批回滚，返回 false。
+    /// </summary>
+    public static bool ExecuteBatch(string sql, IEnumerable<(string Name, object? Value)[]> rows)
+    {
+        try
+        {
+            using var conn = Open();
+            using var tx = conn.BeginTransaction();
+            using var cmd = conn.CreateCommand();
+            cmd.Transaction = tx;
+            cmd.CommandText = sql;
+            foreach (var args in rows)
+            {
+                cmd.Parameters.Clear();
+                foreach (var (name, value) in args)
+                    cmd.Parameters.AddWithValue(name, value ?? DBNull.Value);
+                cmd.ExecuteNonQuery();
+            }
+            tx.Commit();
+            return true;
+        }
+        catch (SqliteException e)
+        {
+            Logger.Error($"数据库批量操作失败: {e.Message}");
+            Logger.Error(sql);
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// 在一个连接、一个事务里执行一组不同的语句（每项一条 SQL + 参数）。任何一条失败整组回滚，返回 false。
+    /// 用于「先删后插」这类必须一起成功的批量写。
+    /// </summary>
+    public static bool ExecuteAll(IEnumerable<(string Sql, (string Name, object? Value)[] Args)> statements)
+    {
+        try
+        {
+            using var conn = Open();
+            using var tx = conn.BeginTransaction();
+            foreach (var (sql, args) in statements)
+            {
+                using var cmd = conn.CreateCommand();
+                cmd.Transaction = tx;
+                cmd.CommandText = sql;
+                foreach (var (name, value) in args)
+                    cmd.Parameters.AddWithValue(name, value ?? DBNull.Value);
+                cmd.ExecuteNonQuery();
+            }
+            tx.Commit();
+            return true;
+        }
+        catch (SqliteException e)
+        {
+            Logger.Error($"数据库批量操作失败: {e.Message}");
             return false;
         }
     }

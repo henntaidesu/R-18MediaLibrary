@@ -6,6 +6,9 @@ using R18MediaLibrary.Core;
 
 namespace R18MediaLibrary.Services;
 
+/// <summary>登录检测的三种结论：有效 / 失效（cookie 不认了）/ 连不上（网络、代理、站点报错——判断不了）。</summary>
+public enum LoginCheck { Valid, Invalid, Unreachable }
+
 /// <summary>「账号访问」页上的一个账号：站点、用户号、显示名、最近一次自动维护的结果、能否自动续期（有浏览器资料）。</summary>
 public sealed record AccountInfo(string Site, string UserId, string Name, AccountKeeper.KeepStatus? Keep, bool CanKeep);
 
@@ -72,12 +75,48 @@ public static class AccountService
         return result;
     }
 
-    /// <summary>检测某账号的登录是否有效；有效时记下显示名。</summary>
+    /// <summary>检测某账号的登录是否有效；有效时记下显示名。连不上站点时 Message 以「检测失败（网络）」开头。</summary>
     public static async Task<(bool Ok, string Message)> CheckAsync(string site, string userId)
+    {
+        var (state, message) = await CheckStateAsync(site, userId);
+        return (state == LoginCheck.Valid, message);
+    }
+
+    /// <summary>
+    /// 三态检测：区分「cookie 失效」与「连不上站点」。自动维护（<see cref="AccountKeeper"/>）据此决定要不要
+    /// 动用浏览器资料续 cookie——断网时把账号当失效处理，只会白开一次浏览器、再记一条「需要重新登录」。
+    /// 各站检测接口只回文案，这里按文案归类：明确说「登录已失效 / 未登录 / cookie 无效」的才算失效，
+    /// 其余失败一律算连不上（判断不了时宁可下一轮再查，也不当成失效）。
+    /// </summary>
+    public static async Task<(LoginCheck State, string Message)> CheckStateAsync(string site, string userId)
     {
         var account = SiteAccounts.Find(site, userId);
         if (account == null)
-            return (false, "没有这个账号");
+            return (LoginCheck.Invalid, "没有这个账号");
+        try
+        {
+            var (ok, message) = await CheckRawAsync(site, account);
+            if (ok)
+                return (LoginCheck.Valid, message);
+            return IsInvalidMessage(message)
+                ? (LoginCheck.Invalid, message)
+                : (LoginCheck.Unreachable, "检测失败（网络）：" + message);
+        }
+        catch (Exception e) when (e is System.Net.Http.HttpRequestException or TaskCanceledException
+                                      or System.IO.IOException)
+        {
+            return (LoginCheck.Unreachable, "检测失败（网络）：" + e.Message);
+        }
+    }
+
+    /// <summary>站点明确表示「不认这个会话」的文案（各站 CheckLogin / Test 的失效说法）。</summary>
+    private static bool IsInvalidMessage(string message) =>
+        message.Contains("登录已失效") || message.Contains("未登录") || message.Contains("cookie 无效") ||
+        message.Contains("需要登录") || message.Contains("没有这个账号") || message.Contains("未知站点");
+
+    private static async Task<(bool Ok, string Message)> CheckRawAsync(string site, SiteAccount account)
+    {
+        var userId = account.UserId;
         SiteAccounts.Use(site, userId);
         string name;
         (bool Ok, string Message) result;

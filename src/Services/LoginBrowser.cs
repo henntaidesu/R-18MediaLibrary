@@ -178,6 +178,7 @@ public static class LoginBrowser
             if (web == null || web != _web)
                 return;
             await web.EnsureCoreWebView2Async(env, options);
+            LockDown(web.CoreWebView2);
             web.CoreWebView2.Navigate(target.LoginUrl);
         }
         catch (Exception e)
@@ -185,6 +186,55 @@ public static class LoginBrowser
             Logger.Error($"登录浏览器初始化失败：{e.Message}");
             Finish(false, "内嵌浏览器启动失败（需要 Microsoft Edge WebView2 运行时）：" + e.Message);
         }
+    }
+
+    /// <summary>
+    /// 登录窗口会被串流给网页端的人操作，收紧它能做的事：
+    /// 开发者工具与右键菜单关掉（菜单里有「检查」，且是原生菜单、不在串流画面里）；
+    /// window.open 的新窗口改在本窗口里打开（否则新窗口留在服务器桌面上、不在串流画面里，登录完也不关）；
+    /// 只许打开 http(s) 公网地址——不许 file:// 之类，也不许本机 / 局域网地址，免得借这台电脑的浏览器去探内网。
+    /// </summary>
+    private static void LockDown(CoreWebView2 core)
+    {
+        core.Settings.AreDevToolsEnabled = false;
+        core.Settings.AreDefaultContextMenusEnabled = false;
+        core.NewWindowRequested += (_, e) =>
+        {
+            e.Handled = true;
+            if (IsAllowedLoginNavigation(e.Uri))
+                core.Navigate(e.Uri);
+        };
+        core.NavigationStarting += (_, e) =>
+        {
+            if (!IsAllowedLoginNavigation(e.Uri))
+            {
+                Logger.Warning($"登录浏览器拦下了一次跳转：{e.Uri}");
+                e.Cancel = true;
+            }
+        };
+        core.DownloadStarting += (_, e) => e.Cancel = true;
+    }
+
+    private static bool IsAllowedLoginNavigation(string? url)
+    {
+        if (!Uri.TryCreate(url, UriKind.Absolute, out var u))
+            return false;
+        if (u.Scheme is "about" or "data" && url!.StartsWith("about:blank", StringComparison.OrdinalIgnoreCase))
+            return true;
+        if (u.Scheme != Uri.UriSchemeHttps && u.Scheme != Uri.UriSchemeHttp)
+            return false;
+        if (u.IsLoopback || u.Host.Equals("localhost", StringComparison.OrdinalIgnoreCase) ||
+            u.Host.EndsWith(".local", StringComparison.OrdinalIgnoreCase))
+            return false;
+        if (System.Net.IPAddress.TryParse(u.Host.Trim('[', ']'), out var ip))
+        {
+            var b = ip.MapToIPv4().GetAddressBytes();
+            if (ip.IsIPv6LinkLocal || ip.IsIPv6SiteLocal || ip.IsIPv6UniqueLocal ||
+                b[0] is 10 or 127 or 0 || (b[0] == 172 && b[1] is >= 16 and <= 31) ||
+                (b[0] == 192 && b[1] == 168) || (b[0] == 169 && b[1] == 254) || (b[0] == 100 && b[1] is >= 64 and <= 127))
+                return false;
+        }
+        return true;
     }
 
     /// <summary>每秒看一眼当前站点的 cookie：成了登录态就存成账号、检测、关窗。</summary>

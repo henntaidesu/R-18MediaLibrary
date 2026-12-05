@@ -17,6 +17,11 @@ public class FanboxEnqueueResult
     /// <summary>已在库/已在下载队列而跳过的作品数。</summary>
     public int Skipped { get; init; }
     public string? Error { get; init; }
+    /// <summary>
+    /// 因谷歌网盘文件夹列不出内容而<b>没有入队</b>的投稿号（只有调用方要求「网盘要齐」时才会有）。
+    /// 作家监控据此不把水位线推过它们，下一轮再试——否则网盘短暂失败一次，本体就永远漏下了。
+    /// </summary>
+    public List<string> Incomplete { get; init; } = [];
     public bool Ok => Error is null && PostCount > 0;
 }
 
@@ -84,15 +89,20 @@ public static class FanboxService
     /// 把选中的作品加入下载队列：逐篇 UPSERT works 行，再按文件逐条写 download_list，最后启动下载引擎。
     /// 已入库（已品悦）或已在队列中的作品会跳过。
     /// </summary>
+    /// <param name="requireDrive">
+    /// 对哪些投稿要求「网盘文件夹必须列得出来」：返回 true 的投稿若有网盘文件夹取不到内容，整篇不入队、记进
+    /// <see cref="FanboxEnqueueResult.Incomplete"/>。手动入队不传（照旧有什么下什么），作家监控传。
+    /// </param>
     public static Task<FanboxEnqueueResult> EnqueuePostsAsync(
         PawchiveArtist artist, IReadOnlyList<PawchivePost> posts,
-        string? targetFolder = null, string? targetLib = null) =>
-        Task.Run(() => EnqueuePosts(artist, posts, targetFolder, targetLib));
+        string? targetFolder = null, string? targetLib = null, Func<PawchivePost, bool>? requireDrive = null) =>
+        Task.Run(() => EnqueuePosts(artist, posts, targetFolder, targetLib, requireDrive));
 
     private static FanboxEnqueueResult EnqueuePosts(
         PawchiveArtist artist, IReadOnlyList<PawchivePost> posts,
-        string? targetFolder, string? targetLib)
+        string? targetFolder, string? targetLib, Func<PawchivePost, bool>? requireDrive)
     {
+        var incomplete = new List<string>();
         if (posts.Count == 0)
             return new FanboxEnqueueResult { Error = "未选择任何作品" };
         if (string.IsNullOrEmpty(AppConfig.DownloadPath))
@@ -117,7 +127,12 @@ public static class FanboxService
             }
             // 正文里的谷歌网盘链接也算作品文件：作者常把本体（压缩包）放网盘、站上只归档一张封面图。
             // 共享文件夹要现拉一次目录展开成逐个文件，故放在 IsBusy 之后，免得为已入队的作品白跑一趟。
-            var driveFiles = ResolveDriveFiles(post, workId);
+            var driveFiles = ResolveDriveFiles(post, workId, out var driveFailed);
+            if (driveFailed && requireDrive?.Invoke(post) == true)
+            {
+                incomplete.Add(post.Id);
+                continue;   // 网盘这次没列出来：整篇留到下一轮，别只下一张封面就算完事
+            }
             if (post.Files.Count == 0 && driveFiles.Count == 0)
             {
                 skipped++;
@@ -196,7 +211,10 @@ public static class FanboxService
         // 新作家：记下它的 FANBOX / pawchive 主页与 FANBOX 上的显示名（已有记录的作家不动）
         if (service != FantiaApi.SourceName)
             MakerHomeService.Remember(artist);
-        return new FanboxEnqueueResult { PostCount = postCount, FileCount = fileCount, Skipped = skipped };
+        return new FanboxEnqueueResult
+        {
+            PostCount = postCount, FileCount = fileCount, Skipped = skipped, Incomplete = incomplete,
+        };
     }
 
     // ---------- 扫描导回的作品补元数据 ----------
@@ -305,8 +323,9 @@ public static class FanboxService
     /// 把投稿正文里的谷歌网盘链接摊成待下载文件表（网盘文件号 + 已知文件名，文件名未知时为空）。
     /// 共享文件夹会现拉一次目录展开成逐个文件；拉不到（未公开分享/已删除）就记一笔日志跳过。
     /// </summary>
-    private static List<(string FileId, string Name)> ResolveDriveFiles(PawchivePost post, string workId)
+    private static List<(string FileId, string Name)> ResolveDriveFiles(PawchivePost post, string workId, out bool failed)
     {
+        failed = false;
         var files = new List<(string, string)>();
         foreach (var link in GoogleDriveClient.LinksIn(post.Links))
         {
@@ -315,10 +334,15 @@ public static class FanboxService
                 files.Add((link.Id, ""));
                 continue;
             }
+            // null = 某一层目录请求失败（清单不完整）；空表 = 文件夹没内容 / 未公开分享。两者都按失败处理，
+            // 交给调用方的 requireDrive 逻辑：不把缺了网盘文件的半份作品入队
             var entries = GoogleDriveClient.ListFolderFilesAsync(link.Id).GetAwaiter().GetResult();
-            if (entries.Count == 0)
+            if (entries is not { Count: > 0 })
             {
-                Logger.Warning($"{workId} 的谷歌网盘文件夹取不到内容: {link.Url}");
+                Logger.Warning(entries is null
+                    ? $"{workId} 的谷歌网盘文件夹列目录失败（含子文件夹）: {link.Url}"
+                    : $"{workId} 的谷歌网盘文件夹取不到内容: {link.Url}");
+                failed = true;
                 continue;
             }
             Logger.Info($"{workId} 的谷歌网盘文件夹展开出 {entries.Count} 个文件");

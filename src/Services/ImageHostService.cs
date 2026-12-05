@@ -210,7 +210,11 @@ public static class ImageHostService
             _status = "正在准备…";
             _cts = new CancellationTokenSource();
         }
-        _ = RunAsync(_cts!.Token);
+        var token = _cts!.Token;
+        // 必须进线程池：Kick 多从 UI 线程调（设置页按钮、启动），直接 _ = RunAsync 的话
+        // 查库、逐个 stat 封面、读盘算 SHA256 这些同步段都会跑在 Dispatcher 上，迁移期间界面一卡一卡。
+        // 进度只经 SetStatus 写字段、由设置页轮询，不碰任何控件，所以不需要再切回 UI 线程。
+        _ = Task.Run(() => RunAsync(token));
     }
 
     /// <summary>中止正在进行的迁移（关闭图床开关 / 退出程序时）。</summary>
@@ -470,8 +474,9 @@ public static class ImageHostService
             baseUrl, project, token, pending.Select(t => IconKey(t.Source, t.MakerId)), known, ct);
 
         // pawchive 的防护网关拦浏览器 UA，取它的图要用中性 UA；ci-en 用默认客户端即可
-        using var pawchiveClient = Http.CreateClient(TimeSpan.FromSeconds(20), PawchiveApi.UserAgent);
-        using var plainClient = Http.CreateClient(TimeSpan.FromSeconds(20));
+        // 进程共用客户端（不 Dispose）：每轮新建会重新握手、留下一堆 TIME_WAIT
+        var pawchiveClient = Http.Shared(TimeSpan.FromSeconds(20), PawchiveApi.UserAgent, cookieJar: true);
+        var plainClient = Http.Shared(TimeSpan.FromSeconds(20));
         var handled = 0;
         var failed = 0;
         foreach (var (makerSource, makerId, source) in pending)

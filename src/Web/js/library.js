@@ -1,7 +1,9 @@
 // library.js —— 媒体库家族页面：媒体库 / 标签 / 社团 / 作品形式 / 收藏 的卡片渲染 + 作品详情页。
 async function renderLibs() {
   $('title').textContent = '媒体库';
+  const gen = renderGen;
   const d = await api('/api/libs');
+  if (gen !== renderGen) return;
   curItems = d.libs.map(l => ({ ...l, _key: l.name.toLowerCase() }));
   // 进入媒体库先显示什么由该库的「默认显示」决定（缺省作品）；右上角 ⚙ 打开该库的设置
   drawGroups(curItems, l => ({
@@ -24,17 +26,19 @@ async function createLibFromHome() {
 
 // 媒体库内视图：默认平铺作品，带"显示作品/显示社团"就地切换（不算一级，便于手势返回）
 async function renderLibView(ctx) {
-  const mode = ctx.mode || 'works';
+  const mode = ctx.mode || 'works', gen = renderGen;
   $('title').textContent = ctx.lib;
   if (mode === 'works') {
     setSort(WORK_SORTS, workSort, v => { workSort = v; render(); });
     const d = await api(`/api/libworks?lib=${enc(ctx.lib)}&sort=${workSort}`);
+    if (gen !== renderGen) return;
     curItems = d.works.map(w => ({ ...w, _key: `${w.id} ${w.name} ${w.maker}`.toLowerCase() }));
     drawWorks(curItems);
     prependLibToggle('🏢 显示社团', 'makers');
   } else {
     setSort(MAKER_SORTS, makerSort, v => { makerSort = v; render(); });
     const d = await api(`/api/makers?lib=${enc(ctx.lib)}&sort=${makerSort}`);
+    if (gen !== renderGen) return;
     curItems = d.makers.map(m => ({ ...m, _key: `${m.maker} ${m.display || ''}`.trim().toLowerCase() || '未知社团' }));
     drawGroups(curItems, m => makerGroup(m, () => pushView('works', { lib: ctx.lib, maker: m.maker, label: makerLabel(m) })), '个社团');
     prependLibToggle('▦ 显示作品', 'works');
@@ -47,13 +51,17 @@ function prependLibToggle(label, toMode) {
 }
 async function renderGenres() {
   $('title').textContent = '作品标签';
+  const gen = renderGen;
   const d = await api('/api/genres');
+  if (gen !== renderGen) return;
   curItems = d.genres.map(g => ({ ...g, _key: g.genre.toLowerCase() }));
   drawGroups(curItems, g => ({ title: g.genre, caption: `${g.count} 个作品`, onClick: () => pushView('makers', { genre: g.genre }) }), '个标签');
 }
 async function renderTypes() {
   $('title').textContent = '作品形式';
+  const gen = renderGen;
   const d = await api('/api/types');
+  if (gen !== renderGen) return;
   curItems = d.types.map(t => ({ ...t, _key: t.type.toLowerCase() }));
   drawGroups(curItems, t => ({ title: t.type, caption: `${t.count} 个作品`, onClick: () => pushView('makers', { type: t.type }) }), '个形式');
 }
@@ -61,7 +69,9 @@ async function renderTypes() {
 async function renderAllMakers() {
   $('title').textContent = '作品社团';
   setSort(MAKER_SORTS, makerSort, v => { makerSort = v; render(); });
+  const gen = renderGen;
   const d = await api('/api/makers?sort=' + makerSort);
+  if (gen !== renderGen) return;
   curItems = d.makers.map(m => ({ ...m, _key: `${m.maker} ${m.display || ''}`.trim().toLowerCase() || '未知社团' }));
   drawGroups(curItems, m => makerGroup(m, () => pushView('works', { maker: m.maker, label: makerLabel(m) })), '个社团');
 }
@@ -70,11 +80,12 @@ async function renderMakers(ctx) {
   $('title').textContent = ctx.genre || ctx.type || ctx.lib || '作品社团';
   const q = new URLSearchParams();
   if (ctx.lib) q.set('lib', ctx.lib); if (ctx.genre) q.set('genre', ctx.genre); if (ctx.type) q.set('type', ctx.type);
-  const switchable = !!(ctx.genre || ctx.type);
+  const switchable = !!(ctx.genre || ctx.type), gen = renderGen;
   if (switchable && ctx.mode === 'works') {
     setSort(WORK_SORTS, workSort, v => { workSort = v; render(); });
     q.set('all', '1'); q.set('sort', workSort);   // all=1：不按社团过滤，列出该分组的全部作品
     const d = await api('/api/works?' + q);
+    if (gen !== renderGen) return;
     curItems = d.works.map(w => ({ ...w, _key: `${w.id} ${w.name} ${w.maker}`.toLowerCase() }));
     drawWorks(curItems);
     prependLibToggle('🏢 显示社团', 'makers');
@@ -83,6 +94,7 @@ async function renderMakers(ctx) {
   setSort(MAKER_SORTS, makerSort, v => { makerSort = v; render(); });
   q.set('sort', makerSort);
   const d = await api('/api/makers?' + q);
+  if (gen !== renderGen) return;
   curItems = d.makers.map(m => ({ ...m, _key: `${m.maker} ${m.display || ''}`.trim().toLowerCase() || '未知社团' }));
   drawGroups(curItems, m => makerGroup(m, () => pushView('works', { ...ctx, mode: undefined, maker: m.maker, label: makerLabel(m) })), '个社团');
   if (switchable) prependLibToggle('▦ 显示作品', 'works');
@@ -129,7 +141,9 @@ async function renderWorks(url, title, sortable) {
   $('title').textContent = title;
   if (sortable) setSort(WORK_SORTS, workSort, v => { workSort = v; render(); });
   const full = url.includes('sort=') ? url : url + (url.includes('?') ? '&' : '?') + 'sort=' + workSort;
+  const gen = renderGen;
   const d = await api(full);
+  if (gen !== renderGen) return;
   curItems = d.works.map(w => ({ ...w, _key: `${w.id} ${w.name} ${w.maker}`.toLowerCase() }));
   drawWorks(curItems);
 }
@@ -160,7 +174,9 @@ async function renderDetail(ctx) {
   const id = ctx.id;
   $('title').textContent = ''; $('sort').hidden = true;
   $('topbar').classList.add('detail-mode');   // 顶栏不显示作品名，仅留按钮
+  const gen = renderGen;
   const d = await api('/api/detail?id=' + enc(id));
+  if (gen !== renderGen) return;   // 已离开本页：别把旧作品的按钮追加进 #detailActions
   if (d.error) { $('content').appendChild(el('div', 'empty', '作品不存在')); return; }
   const root = el('div', 'detail');
   root.appendChild(el('h1', null, d.name || d.id));
@@ -190,9 +206,10 @@ async function renderDetail(ctx) {
   const addF = (k, node) => { if (node == null) return; fields.appendChild(el('div', 'k', k)); const v = el('div', 'v'); if (typeof node === 'string') v.textContent = node; else v.appendChild(node); fields.appendChild(v); };
   const link = (text, col, val) => { const a = el('a', null, text); a.onclick = () => pushView('filter', { col, val, label: text }); return a; };
   const multi = (text, col, sep) => { const w = el('span'); const parts = (text || '').split(sep).map(s => s.trim()).filter(Boolean); parts.forEach((p, i) => { w.appendChild(link(p, col, p)); if (i < parts.length - 1) w.appendChild(document.createTextNode(' / ')); }); return parts.length ? w : null; };
-  // 作品号：点击在新标签打开 DLsite 作品页（对齐 WPF 详情 RJ 超链接）
-  const idLink = el('a', null, d.id); idLink.href = `https://www.dlsite.com/maniax/work/=/product_id/${enc(d.id)}.html`; idLink.target = '_blank'; idLink.rel = 'noopener';
-  addF('作品号', idLink);
+  // 作品号：点击在新标签打开作品的来源页（服务端按来源给 pageUrl：DLsite / FANBOX / E-Hentai / pixiv …；没有就只显示文字）
+  const idText = d.pageId || d.id;
+  if (d.pageUrl) { const idLink = el('a', null, idText); idLink.href = d.pageUrl; idLink.target = '_blank'; idLink.rel = 'noopener noreferrer'; addF('作品号', idLink); }
+  else addF('作品号', idText);
   if (d.maker) addF('社团', link(d.maker, 'maker_name', d.maker));
   if (d.sellDate) addF('販売日', d.sellDate);
   if (d.series) addF('系列', link(d.series, 'series', d.series));
@@ -218,6 +235,7 @@ async function renderDetail(ctx) {
     const mb = el('button', 'toggle', '📦 移动媒体库');
     mb.onclick = async () => {
       const t = await api('/api/downtargets');
+      if (gen !== renderGen) return;
       if (!t.libs || !t.libs.length) { await uiAlert('尚未配置媒体库文件夹（请在桌面端添加）'); return; }
       const target = await pickTarget(t.libs);
       if (!target) return;

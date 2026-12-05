@@ -82,8 +82,8 @@ public static class DlsiteWatchService
 
     private static readonly object Sync = new();
     private static CancellationTokenSource? _cts;
-    private static bool _busy;
-    private static string _status = "";
+    /// <summary>单实例串行闸：忙时手动检查 / Kick 排队，见 <see cref="WatchGate"/>。</summary>
+    private static readonly WatchGate Gate = new("DLsite 社团监控检查");
 
     private const string Columns =
         "\"maker_id\", \"maker_name\", \"interval_min\", \"enabled\", \"last_check\", " +
@@ -116,16 +116,27 @@ public static class DlsiteWatchService
             "SELECT COUNT(*) FROM \"dlsite_watch_works\" WHERE \"maker_id\" = @m AND \"state\" IN (@p, @b)",
             ("@m", makerId), ("@p", StatePending), ("@b", StateBackfill)) ?? 0L);
 
-    public static (bool Busy, string Status) State()
+    /// <summary>全部监控各自还在等资源的作品数（一次 GROUP BY，卡片列表别逐张查库）；没有的不在表里。</summary>
+    public static Dictionary<string, int> PendingCounts()
     {
-        lock (Sync)
-            return (_busy, _status);
+        var map = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        foreach (var r in Db.Select(
+                     "SELECT \"maker_id\", COUNT(*) FROM \"dlsite_watch_works\" WHERE \"state\" IN (@p, @b) " +
+                     "GROUP BY \"maker_id\"",
+                     ("@p", StatePending), ("@b", StateBackfill)) ?? [])
+            if (r[0] is string id)
+                map[id] = Convert.ToInt32(r[1] ?? 0L);
+        return map;
     }
 
+    public static (bool Busy, string Status) State() => Gate.State();
+
     /// <summary>不在检查时的常驻提示；两端共用这一句。</summary>
-    public static string IdleSummary()
+    public static string IdleSummary() => IdleSummary(All());
+
+    /// <summary>同上，用调用方已查好的监控列表。</summary>
+    public static string IdleSummary(List<DlsiteWatch> all)
     {
-        var all = All();
         if (all.Count == 0)
             return "";
         var live = all.Count(w => w.Enabled);
@@ -218,11 +229,15 @@ public static class DlsiteWatchService
             ("@lib", lib ?? ""), ("@folder", folder ?? ""),
             ("@dl", existing?.Downloaded ?? 0), ("@time", now), ("@k", kind));
 
-        // 重新添加即重新定基线：以前记过的作品状态一并作废
-        Db.Execute("DELETE FROM \"dlsite_watch_works\" WHERE \"maker_id\" = @m", ("@m", key));
+        // 重新添加即重新定基线：以前记过的作品状态一并作废。删旧 + 记新放在同一个事务里（几百件作品逐条提交太慢，
+        // 中途失败也不会留下「旧的删了、新的只记一半」——那样没记上的老作品下一轮会被当成新作品）
         var state = includeExisting ? StateBackfill : StateBase;
-        foreach (var id in works)
-            InsertWork(key, id, state, now);
+        var statements = new List<(string, (string, object?)[])>
+        {
+            ("DELETE FROM \"dlsite_watch_works\" WHERE \"maker_id\" = @m", [("@m", key)]),
+        };
+        statements.AddRange(works.Select(id => (InsertWorkSql, InsertWorkArgs(key, id, state, now))));
+        Db.ExecuteAll(statements);
 
         Logger.Info($"DLsite 监控已添加：{(name.Length > 0 ? name : key)}" +
             $"（现有 {works.Count} 件作品，每 {interval} 分钟检查一次{(includeExisting ? "，含现有作品" : "")}）");
@@ -283,28 +298,29 @@ public static class DlsiteWatchService
         }
     }
 
+    /// <summary>立刻扫一遍到点的监控；正在检查时排到这一轮之后。</summary>
     public static void Kick()
     {
         if (!AppConfig.DlsiteWatchEnabled)
             return;
-        _ = RunExclusiveAsync(ct => SweepDueAsync(ct), LoopToken());
+        _ = Gate.RunAsync("sweep", SweepDueAsync, LoopToken());
     }
 
     /// <summary>手动「立即检查」某个社团（不受总开关、到点与否、重找间隔影响）。</summary>
     public static Task CheckNowAsync(string makerId) =>
-        RunExclusiveAsync(async ct =>
+        Gate.RunAsync("one:" + makerId, async ct =>
         {
             if (Get(makerId) is { } w)
-                await CheckOneAsync(w, force: true, ct);
+                await SafeCheckAsync(w, force: true, ct);
         }, LoopToken());
 
     public static Task CheckAllAsync() =>
-        RunExclusiveAsync(async ct =>
+        Gate.RunAsync("all", async ct =>
         {
             foreach (var w in All())
             {
                 ct.ThrowIfCancellationRequested();
-                await CheckOneAsync(w, force: true, ct);
+                await SafeCheckAsync(w, force: true, ct);
             }
         }, LoopToken());
 
@@ -323,7 +339,7 @@ public static class DlsiteWatchService
             while (!ct.IsCancellationRequested)
             {
                 if (AppConfig.DlsiteWatchEnabled)
-                    await RunExclusiveAsync(SweepDueAsync, ct);
+                    await Gate.RunAsync("sweep", SweepDueAsync, ct, queue: false);   // 忙就等下一个整分
                 await Task.Delay(Tick, ct);
             }
         }
@@ -342,38 +358,28 @@ public static class DlsiteWatchService
         foreach (var w in All().Where(w => w.Enabled && DueAt(w) <= DateTime.Now))
         {
             ct.ThrowIfCancellationRequested();
-            await CheckOneAsync(w, force: false, ct);
+            await SafeCheckAsync(w, force: false, ct);
         }
     }
 
-    private static async Task RunExclusiveAsync(Func<CancellationToken, Task> body, CancellationToken ct)
+    /// <summary>
+    /// 检查一项监控，出了意外也照样写 last_check 与结果：不写的话 DueAt 一直是「到点」，
+    /// 每个整分都会把整份作品列表（最多 200 页）重抓一遍。
+    /// </summary>
+    private static async Task SafeCheckAsync(DlsiteWatch w, bool force, CancellationToken ct)
     {
-        lock (Sync)
-        {
-            if (_busy)
-                return;
-            _busy = true;
-            _status = "正在准备…";
-        }
         try
         {
-            await body(ct);
+            await CheckOneAsync(w, force, ct);
         }
         catch (OperationCanceledException)
         {
-            // 正常取消
+            throw;
         }
         catch (Exception e)
         {
-            Logger.Error(e, "DLsite 社团监控检查");
-        }
-        finally
-        {
-            lock (Sync)
-            {
-                _busy = false;
-                _status = "";
-            }
+            Logger.Error(e, $"DLsite 社团监控检查 {w.Display}");
+            Save(w.MakerId, lastCheck: Now(), lastResult: "检查出错：" + e.Message);
         }
     }
 
@@ -392,8 +398,8 @@ public static class DlsiteWatchService
 
         var known = KnownWorks(w.MakerId);
         var fresh = listed.Where(id => !known.ContainsKey(id)).ToList();
-        foreach (var id in fresh)
-            InsertWork(w.MakerId, id, StatePending, now);
+        if (fresh.Count > 0)
+            Db.ExecuteBatch(InsertWorkSql, fresh.Select(id => InsertWorkArgs(w.MakerId, id, StatePending, now)));
         if (fresh.Count > 0)
             Logger.Info($"DLsite 社团监控 {w.Display}：发现 {fresh.Count} 件新作品（{string.Join(", ", fresh)}）");
 
@@ -506,23 +512,22 @@ public static class DlsiteWatchService
             // asmr.one 没有 → 回退 AS 论坛
         }
 
-        // 新作品等的就是论坛出资源，故不看 7 天「无结果」缓存，直接搜；搜完照常写回缓存
-        List<AsSearchResult> posts;
-        try
+        // 新作品等的就是论坛出资源，故不看 7 天「无结果」缓存，直接搜；搜完照常写回缓存。
+        // 搜索失败（断网 / 站点报错）不能当成「没帖子」：既不写「无结果」缓存，也不回 NoSource——
+        // backfill 作品只找一次，回 NoSource 会被永久记成 nosource
+        var posts = await AnimeSharing.TrySearchWorkAsync(id);
+        ct.ThrowIfCancellationRequested();
+        if (posts == null)
         {
-            posts = await AnimeSharing.SearchWorkAsync(id);
-        }
-        catch (Exception e) when (e is not OperationCanceledException)
-        {
-            AsScanCache.Store(id, -1);
-            Logger.Warning($"DLsite 社团监控 {id} 搜索 AS 论坛失败：{e.Message}");
+            Logger.Warning($"DLsite 社团监控 {id} 搜索 AS 论坛失败，下一轮再试");
             return (Outcome.Error, true);
         }
         AsScanCache.Store(id, posts.Count);
         if (posts.Count == 0)
             return (Outcome.NoSource, true);
 
-        await WebServer.StartAutoDownloadAsync(id, w.TargetLib, w.TargetFolder);
+        // 已取到的 DL API 数据与搜索结果一并交过去：入队与后台解析就不必再各查一遍
+        await WebServer.StartAutoDownloadAsync(id, w.TargetLib, w.TargetFolder, data, posts);
         return (Outcome.Queued, true);
     }
 
@@ -572,11 +577,12 @@ public static class DlsiteWatchService
         return map;
     }
 
-    private static void InsertWork(string makerId, string workId, string state, string now) =>
-        Db.Execute(
-            "INSERT OR IGNORE INTO \"dlsite_watch_works\" (\"maker_id\", \"work_id\", \"state\", \"first_seen\", \"last_try\") " +
-            "VALUES (@m, @w, @s, @t, '')",
-            ("@m", makerId), ("@w", workId), ("@s", state), ("@t", now));
+    private const string InsertWorkSql =
+        "INSERT OR IGNORE INTO \"dlsite_watch_works\" (\"maker_id\", \"work_id\", \"state\", \"first_seen\", \"last_try\") " +
+        "VALUES (@m, @w, @s, @t, '')";
+
+    private static (string, object?)[] InsertWorkArgs(string makerId, string workId, string state, string now) =>
+        [("@m", makerId), ("@w", workId), ("@s", state), ("@t", now)];
 
     private static void SetWorkState(string makerId, string workId, string state, string? lastTry)
     {
@@ -641,11 +647,7 @@ public static class DlsiteWatchService
             args.ToArray());
     }
 
-    private static void SetStatus(string text)
-    {
-        lock (Sync)
-            _status = text;
-    }
+    private static void SetStatus(string text) => Gate.SetStatus(text);
 
     private static string Now() => DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
 

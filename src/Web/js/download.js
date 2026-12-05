@@ -30,7 +30,15 @@ function renderDownloadSection() {
   const startBtn = el('button', 'icon-btn primary', '开始下载'); startBtn.id = 'engineBtn';
   startBtn.onclick = async () => { const running = startBtn.dataset.running === '1'; await apiPost('/api/engine', { action: running ? 'stop' : 'start' }); loadDownloads(); };
   // 没有「清除已完成」：已入库的作品由服务端（/api/downloads 时）自动移出列表，到「已下载」里看
-  const cn = el('button', 'icon-btn', '清除无可用连接'); cn.onclick = async () => { await apiPost('/api/clearnolink'); loadDownloads(); };
+  const cn = el('button', 'icon-btn', '清除无可用连接'); cn.onclick = async () => {
+    if (!await uiConfirm('把所有「无可用下载连接」的作品从下载列表移除？（已入库的作品不受影响）', { okText: '清除', danger: true })) return;
+    await apiPost('/api/clearnolink'); loadDownloads();
+  };
+  // 清除无效链接：有分卷「链接本身失效」（文件失效 / 网盘不支持 / 需会员…）的作品整个移出列表，重新解析也救不回来
+  const ci = el('button', 'icon-btn', '清除无效链接'); ci.onclick = async () => {
+    if (!await uiConfirm('把含有失效链接（文件失效、网盘不支持、需会员等）的作品从下载列表移除？已下载的部分文件会一并删除；已入库的作品不受影响。', { okText: '清除', danger: true })) return;
+    await apiPost('/api/clearinvalid'); loadDownloads();
+  };
   // 清空列表：唯一会删掉等待中任务的批量动作，红色 + 二次确认
   const ca = el('button', 'icon-btn danger', '清空列表');
   ca.onclick = async () => {
@@ -47,21 +55,33 @@ function renderDownloadSection() {
   usage.style.cursor = 'pointer'; usage.title = '点击查看各网盘流量详情';
   usage.onclick = showUsageDetail;
   // 可用性由每秒轮询的 /api/downloads 回填（见 loadDownloads），初始先禁用，避免空列表时点了没反应
-  cn.id = 'clearNoLinkBtn'; ca.id = 'clearAllBtn'; ra.id = 'reparseAllBtn';
-  cn.disabled = ca.disabled = ra.disabled = true;
+  cn.id = 'clearNoLinkBtn'; ci.id = 'clearInvalidBtn'; ca.id = 'clearAllBtn'; ra.id = 'reparseAllBtn';
+  cn.disabled = ci.disabled = ca.disabled = ra.disabled = true;
   // 顺序：视图切换 → 引擎控制（主按钮）→ 修复 → 清理（由轻到重，破坏性最强的清空列表压在最后）→ 用量 / 帮助
-  bar.append(dled, startBtn, ra, cn, ca, usage, helpButton());
+  bar.append(dled, startBtn, ra, cn, ci, ca, usage, helpButton());
   host.appendChild(bar);
   host.appendChild(el('div', null)).id = 'dlList';
   loadDownloads(); loadUsage();
   pollTimer = setInterval(loadDownloads, 1000);
   usageTimer = setInterval(loadUsage, 15000);
 }
+// 最近一次 /api/downloads 的结果：点展开/收起时先拿它立刻重画（箭头与已有数据马上响应），再去取新数据；
+// 以前每次点击都要等一整轮请求（服务端要汇总整张下载表）回来才有反应，列表大时明显发卡
+let dlLast = null, dlSeq = 0;
 async function loadDownloads() {
   if (section !== 'download' || dlView !== 'download') return;
   // 只要展开着的分区的作品、展开着的作品的文件明细（服务端据此裁剪，见 WebServer.ApiDownloads）
   const q = `secs=${enc([...dlSectionOpen].join(','))}&open=${enc([...dlExpanded].join(','))}`;
+  // 每秒轮询与点击触发的请求会交叠：只认最后发出的那个，旧响应晚到不能把新画面盖回去
+  const seq = ++dlSeq;
   let d; try { d = await api('/api/downloads?' + q); } catch (e) { return; }
+  if (seq !== dlSeq || section !== 'download' || dlView !== 'download') return;
+  dlLast = d;
+  renderDownloads(d);
+}
+// 先用手上的数据立刻重画，再取新数据（展开/收起用）
+function dlRelayout() { if (dlLast) renderDownloads(dlLast); loadDownloads(); }
+function renderDownloads(d) {
   const btn = $('engineBtn');
   if (btn) {
     if (d.engine.running) { btn.dataset.running = '1'; if (d.engine.stopRequested) { btn.textContent = '暂停中…'; btn.disabled = true; } else { btn.textContent = '暂停下载'; btn.disabled = false; } }
@@ -71,6 +91,7 @@ async function loadDownloads() {
   const acts = d.actions || {};
   const setEnabled = (id, on) => { const b = $(id); if (b && b.dataset.busy !== '1') b.disabled = !on; };
   setEnabled('clearNoLinkBtn', acts.canClearNoLink);
+  setEnabled('clearInvalidBtn', acts.canClearInvalid);
   setEnabled('clearAllBtn', acts.canClearAll);
   setEnabled('reparseAllBtn', acts.canReparseAll);
   const list = $('dlList'); if (!list) return;
@@ -88,7 +109,7 @@ async function loadDownloads() {
     const head = el('div', 'dlshead');
     head.append(el('span', 'dtoggle', open ? '▾' : '▸'), el('span', 'dlsname', s.label));
     head.append(dlSumOf(s), el('span', 'dsp', s.speed || ''));
-    head.onclick = () => { if (dlSectionOpen.has(s.key)) dlSectionOpen.delete(s.key); else dlSectionOpen.add(s.key); loadDownloads(); };
+    head.onclick = () => { if (dlSectionOpen.has(s.key)) dlSectionOpen.delete(s.key); else dlSectionOpen.add(s.key); dlRelayout(); };
     sec.appendChild(head);
     if (open) {
       const body = el('div', 'dlsbody');
@@ -104,7 +125,7 @@ async function loadDownloads() {
         const mhead = el('div', 'dlshead dlmhead');
         mhead.append(el('span', 'dtoggle', mopen ? '▾' : '▸'), el('span', 'dlsname', m.name));
         mhead.append(dlSumOf(m), el('span', 'dsp', m.speed || ''));
-        mhead.onclick = () => { if (dlMakerOpen.has(mkey)) dlMakerOpen.delete(mkey); else dlMakerOpen.add(mkey); loadDownloads(); };
+        mhead.onclick = () => { if (dlMakerOpen.has(mkey)) dlMakerOpen.delete(mkey); else dlMakerOpen.add(mkey); dlRelayout(); };
         body.appendChild(mhead);
         if (mopen) {
           const mbody = el('div', 'dlmbody');
@@ -161,7 +182,7 @@ function renderDlGroup(g) {
   const tog = el('span', 'dtoggle', open ? '▾' : '▸');
   // 显示作品名（过长截断，标题悬浮显示全名）；无名称时回退到番号
   const rj = el('div', 'rj', g.name || g.id || '(未知)'); rj.title = g.name ? `${g.name}（${g.id}）` : (g.id || '');
-  const toggle = () => { if (dlExpanded.has(g.id)) dlExpanded.delete(g.id); else dlExpanded.add(g.id); loadDownloads(); };
+  const toggle = () => { if (dlExpanded.has(g.id)) dlExpanded.delete(g.id); else dlExpanded.add(g.id); dlRelayout(); };
   tog.onclick = toggle; rj.onclick = toggle;
   // 进度条恒为蓝色（对齐 WPF）；状态用文字颜色区分，不给进度条上色
   const prog = el('div', 'dprog'); const pi = el('i'); pi.style.width = g.pct + '%';
@@ -171,14 +192,16 @@ function renderDlGroup(g) {
   row.append(tog, rj, prog, stt, sp);
   const act = el('div', 'dacts');
   if (g.canOpen) { const b = el('button', 'mini', '跳转作品'); b.onclick = () => gotoWork(g.id); act.appendChild(b); }
+  // 源站页面：新标签页打开作品在源站上的页面（DLsite / pawchive / Fantia / E-Hentai / pixiv），用 <a> 以便中键、右键复制链接
+  if (g.pageUrl) { const a = el('a', 'mini', '源站页面'); a.href = g.pageUrl; a.target = '_blank'; a.rel = 'noopener noreferrer'; a.title = g.pageUrl; act.appendChild(a); }
   if (g.canResume) { const b = el('button', 'mini', '下载'); b.onclick = async () => { await apiPost('/api/resumework', { id: g.id }); loadDownloads(); }; act.appendChild(b); }
   if (g.canPause) { const b = el('button', 'mini', '停止'); b.onclick = async () => { await apiPost('/api/pausework', { id: g.id }); loadDownloads(); }; act.appendChild(b); }
   if (g.canReparse) {
     const rp = el('button', 'mini', '重新解析'); rp.onclick = async () => { await apiPost('/api/reparse', { id: g.id }); loadDownloads(); };
-    const rs = el('button', 'mini', '重新搜索'); rs.onclick = async () => { if (await uiConfirm(`将删除 ${g.id} 已下载的分卷与文件夹，并重新搜索。是否继续？`, { danger: true })) { await apiPost('/api/research', { id: g.id }); gotoSearch(g.id); } };
+    const rs = el('button', 'mini', '重新搜索'); rs.onclick = async () => { if (await uiConfirm(`将删除 ${g.id} 在下载缓存里的分卷与文件夹并重新搜索（已入库的作品不受影响）。是否继续？`, { danger: true })) { await apiPost('/api/research', { id: g.id }); gotoSearch(g.id); } };
     act.append(rp, rs);
   }
-  if (g.canDelete) { const b = el('button', 'mini danger', '删除'); b.onclick = async () => { if (await uiConfirm(`将从下载列表删除 ${g.id}，并删除其作品记录与下载缓存。是否继续？`, { danger: true })) { await apiPost('/api/deletework', { id: g.id }); loadDownloads(); } }; act.appendChild(b); }
+  if (g.canDelete) { const b = el('button', 'mini danger', '删除'); b.onclick = async () => { if (await uiConfirm(`将从下载列表删除 ${g.id}。未入库的作品会连同下载缓存一起删除；已入库的作品不受影响。是否继续？`, { danger: true })) { await apiPost('/api/deletework', { id: g.id }); loadDownloads(); } }; act.appendChild(b); }
   row.appendChild(act);   // 没有按钮也占住按钮列，各行进度条/状态才对得齐
   c.appendChild(row);
   const ch = el('div', 'children' + (open ? ' open' : ''));

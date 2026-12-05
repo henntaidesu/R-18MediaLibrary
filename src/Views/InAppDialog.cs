@@ -24,9 +24,12 @@ public static class InAppDialog
     public static void Warn(DependencyObject? owner, string message, string title) =>
         Show(owner, message, title, yesNo: false);
 
-    /// <summary>确认对话框（是/否），返回是否选择"是"。</summary>
-    public static bool Confirm(DependencyObject? owner, string message, string title) =>
-        Show(owner, message, title, yesNo: true);
+    /// <summary>
+    /// 确认对话框（是/否），返回是否选择"是"。danger=true 用于删除 / 清空这类不可逆操作（同 Web 的 uiConfirm danger）：
+    /// 「是」画成红色危险按钮，回车不再直接确认，要实打实点那颗按钮。
+    /// </summary>
+    public static bool Confirm(DependencyObject? owner, string message, string title, bool danger = false) =>
+        Show(owner, message, title, yesNo: true, danger);
 
     /// <summary>
     /// 多按钮选择对话框（程序内覆盖层）。返回被点击按钮的索引；关闭/Esc 返回 -1。
@@ -330,7 +333,7 @@ public static class InAppDialog
         return dim;
     }
 
-    private static bool Show(DependencyObject? owner, string message, string title, bool yesNo)
+    private static bool Show(DependencyObject? owner, string message, string title, bool yesNo, bool danger = false)
     {
         var window = ResolveWindow(owner);
         var root = window?.Content as UIElement;
@@ -357,7 +360,7 @@ public static class InAppDialog
             frame.Continue = false;
         }
 
-        var overlay = BuildOverlay(title, message, yesNo, Close);
+        var overlay = BuildOverlay(title, message, yesNo, Close, danger);
         adorner = new OverlayAdorner(root, overlay);
         layer.Add(adorner);
         overlay.Loaded += (_, _) => Keyboard.Focus(overlay);
@@ -367,7 +370,8 @@ public static class InAppDialog
         return result;
     }
 
-    private static FrameworkElement BuildOverlay(string title, string message, bool yesNo, Action<bool> close)
+    private static FrameworkElement BuildOverlay(string title, string message, bool yesNo, Action<bool> close,
+        bool danger = false)
     {
         var dim = new Grid
         {
@@ -416,7 +420,9 @@ public static class InAppDialog
             var no = MakeButton(I18n.Tr("否"), primary: false);
             no.Click += (_, _) => close(false);
             buttons.Children.Add(no);
-            var yes = MakeButton(I18n.Tr("是"), primary: true);
+            var yes = MakeButton(I18n.Tr("是"), primary: !danger);
+            if (danger && Application.Current?.TryFindResource("DangerButton") is Style dangerStyle)
+                yes.Style = dangerStyle;
             yes.Margin = new Thickness(8, 0, 0, 0);
             yes.Click += (_, _) => close(true);
             buttons.Children.Add(yes);
@@ -433,9 +439,9 @@ public static class InAppDialog
 
         dim.KeyDown += (_, e) =>
         {
-            if (e.Key == Key.Enter)
+            if (e.Key == Key.Enter && !danger)
             {
-                close(true);   // 回车=确定/是
+                close(true);   // 回车=确定/是（危险操作不认回车，免得连按 / 按住回车就删掉东西）
                 e.Handled = true;
             }
             else if (e.Key == Key.Escape)

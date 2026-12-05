@@ -23,13 +23,23 @@ public class AsSearchResult
 /// </summary>
 public static class AnimeSharing
 {
-    /// <summary>按番号搜索论坛，逐条解析搜索结果列表。</summary>
-    public static async Task<List<AsSearchResult>> SearchWorkAsync(string workId)
+    /// <summary>
+    /// 按番号搜索论坛，逐条解析搜索结果列表。请求失败时返回空列表——与「真没有帖子」分不开，
+    /// 要据结果写「无结果」缓存或下结论的调用方请改用 <see cref="TrySearchWorkAsync"/>。
+    /// </summary>
+    public static async Task<List<AsSearchResult>> SearchWorkAsync(string workId) =>
+        await TrySearchWorkAsync(workId) ?? [];
+
+    /// <summary>
+    /// 同 <see cref="SearchWorkAsync"/>，但请求失败（断网、超时、站点报错）返回 null：
+    /// 失败若当成 0 条结果，会被写进 7 天「无结果」缓存、或把作品永久判成没有资源。
+    /// </summary>
+    public static async Task<List<AsSearchResult>?> TrySearchWorkAsync(string workId)
     {
         var results = new List<AsSearchResult>();
         try
         {
-            using var client = Http.CreateClient();
+            var client = Http.Shared();
             var url = $"https://www.anime-sharing.com/search/52383544/?q={workId}&o=relevance";
             var html = await client.GetStringAsync(url);
             var doc = new HtmlDocument();
@@ -38,7 +48,18 @@ public static class AnimeSharing
             var items = doc.DocumentNode.SelectNodes(
                 "//*[contains(@class,'block-body')]//*[contains(@class,'block-row')]");
             if (items == null)
+            {
+                // 没有结果列表：多半是真没搜到。但论坛的防刷限流（XenForo：You must wait at least N seconds…）
+                // 也是一张没有结果列表的页面——那种只能算失败，不能当 0 条写进「无结果」缓存。
+                // 只认这一句明确的限流提示；其它认不出的页面仍按 0 条处理（拿不准时别把真「没搜到」判成失败，
+                // 否则占位行会一直卡在「搜索可用下载连接」）
+                if (html.Contains("You must wait at least", StringComparison.OrdinalIgnoreCase))
+                {
+                    Logger.Warning($"AS 论坛搜索 {workId}：论坛限流（操作太频繁），按失败处理");
+                    return null;
+                }
                 return results;
+            }
 
             foreach (var item in items)
             {
@@ -76,6 +97,7 @@ public static class AnimeSharing
         catch (Exception e)
         {
             Logger.Error(e, "AS 论坛搜索");
+            return null;
         }
         return results;
     }
@@ -83,12 +105,21 @@ public static class AnimeSharing
     /// <summary>
     /// 从帖子页面提取被 debrid-link 支持的网盘下载链接。
     /// 返回 (链接列表, 帖子标题)；多于一个链接时过滤掉 mp3 链接（除非全是 mp3）。
+    /// 请求失败时返回空列表——与「帖子里真没有链接」分不开，要据此下结论（判「无可用下载连接」）的调用方
+    /// 请改用 <see cref="TryGetWorkDownUrlsAsync"/>。
     /// </summary>
-    public static async Task<(List<string> Urls, string? Title)> GetWorkDownUrlsAsync(string threadPath)
+    public static async Task<(List<string> Urls, string? Title)> GetWorkDownUrlsAsync(string threadPath) =>
+        await TryGetWorkDownUrlsAsync(threadPath) ?? (new List<string>(), null);
+
+    /// <summary>
+    /// 同 <see cref="GetWorkDownUrlsAsync"/>，但请求失败（断网、超时、论坛 5xx / 限流）返回 null。
+    /// 帖子已删除（404 / 410）是确定的结论，按「没有链接」返回空列表。
+    /// </summary>
+    public static async Task<(List<string> Urls, string? Title)?> TryGetWorkDownUrlsAsync(string threadPath)
     {
         try
         {
-            using var client = Http.CreateClient();
+            var client = Http.Shared();
             var url = $"https://www.anime-sharing.com/{threadPath}/";
             var html = await client.GetStringAsync(url);
             var doc = new HtmlDocument();
@@ -121,7 +152,7 @@ public static class AnimeSharing
             }
 
             if (hrefList.Count == 0)
-                return ([], title);
+                return (new List<string>(), title);
             if (hrefList.Count > 1)
             {
                 var notMp3 = hrefList.Where(h => !h.Contains("mp3")).ToList();
@@ -132,10 +163,16 @@ public static class AnimeSharing
             // 之后各处按出现顺序取「第一个可用的网盘」，排序一次即全部生效
             return (hrefList.OrderBy(PostCombiner.UrlRank).ToList(), title);
         }
+        catch (System.Net.Http.HttpRequestException e)
+            when (e.StatusCode is System.Net.HttpStatusCode.NotFound or System.Net.HttpStatusCode.Gone)
+        {
+            Logger.Warning($"AS 帖子 {threadPath} 已不存在（{e.StatusCode}）");
+            return (new List<string>(), null);
+        }
         catch (Exception e)
         {
             Logger.Error(e, "AS 帖子链接提取");
-            return ([], null);
+            return null;
         }
     }
 

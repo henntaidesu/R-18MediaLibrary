@@ -129,12 +129,9 @@ public static class FantiaApi
     /// <summary>cookie / 代理变更、账号增删后调用：丢掉全部会话与按账号缓存的数据。</summary>
     public static void Invalidate()
     {
+        // 会话只丢引用、不 Dispose 客户端：别的线程（下载线程换直链、详情页取图）可能正拿着它，Dispose 会让那些请求当场失败
         lock (SessionLock)
-        {
-            foreach (var s in Sessions.Values)
-                s.Client.Dispose();
             Sessions.Clear();
-        }
         lock (PostCache)
             PostCache.Clear();
         lock (FanclubCache)
@@ -724,26 +721,14 @@ public static class FantiaApi
     }
 
     /// <summary>
-    /// 不跟随跳转地发一个请求（带当前账号的 cookie）。会话客户端开着自动跳转，这里单建一个不跳的 handler，
-    /// cookie 手写（只发给 fantia.jp 自己）。
+    /// 不跟随跳转地发一个请求（带当前账号的 cookie）。会话客户端开着自动跳转，这里用进程共用的不跳转客户端
+    /// （不带 cookie 罐，多账号共用不串号），cookie 逐请求手写（只发给 fantia.jp 自己）。
+    /// 一个作品几十个文件逐个换直链，每次新建 handler 会把本机端口耗尽，故不再每次新建。
     /// </summary>
     private static async Task<HttpResponseMessage> SendNoRedirectAsync(HttpRequestMessage request)
     {
-        var (enabled, proxy) = AppConfig.ReadProxy();
-        var handler = new HttpClientHandler
-        {
-            AllowAutoRedirect = false,
-            UseCookies = false,
-            AutomaticDecompression = DecompressionMethods.All,
-        };
-        if (enabled)
-        {
-            handler.Proxy = proxy;
-            handler.UseProxy = true;
-        }
-        using var client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(30) };
-        client.DefaultRequestHeaders.UserAgent.ParseAdd(Http.UserAgent);
-        if (CookieHeader.Length > 0)
+        var client = Http.Shared(TimeSpan.FromSeconds(30), followRedirects: false);
+        if (CookieHeader.Length > 0 && request.RequestUri is { } uri && IsFantiaUrl(uri.ToString()))
             request.Headers.TryAddWithoutValidation("Cookie", CookieHeader);
         return await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead);
     }

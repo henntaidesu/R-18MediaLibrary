@@ -3,7 +3,10 @@
 async function renderSettings() {
   $('title').textContent = '系统设置';
   const host = $('content'); host.innerHTML = '<div class="empty"><span class="spin"></span> 加载中…</div>';
-  let d; try { d = await api('/api/settings'); } catch (e) { return; }
+  // 换分区会 renderGen++：await 回来时已离开设置页（或又点了一次设置）就不再往 #content 里画
+  const gen = renderGen, gone = () => section !== 'settings' || gen !== renderGen;
+  let d; try { d = await api('/api/settings'); } catch (e) { if (!gone() && e.message !== 'unauth') showLoadFailed(host); return; }
+  if (gone()) return;
   host.innerHTML = '';
   const write = (section, key, value) => apiPost('/api/settings', { section, key, value });
   const mkInput = (val, on) => { const i = el('input'); i.value = val; i.onchange = () => on(i.value.trim()); return i; };
@@ -21,7 +24,10 @@ async function renderSettings() {
 
   // 下载（桌面端：缓存路径 / 自动下载+自动解压 / 线程数+最低速度+速度限制 / 解压密码库）
   let s = el('div', 'sec'); s.appendChild(helpHeading('下载', '11.3'));
-  s.appendChild(frow('缓存路径', grow(mkInput(d.downpath, v => write('downpath', 'downpath', v)))));
+  // 缓存路径、代理、图床地址/Token 只能在桌面端改：改到别处等于把下载文件、全部流量或图床凭据送去别人那里
+  const roPath = grow(el('div', 'ro', d.downpath || '未设置'));
+  roPath.title = '请在桌面端修改';
+  s.appendChild(frow('缓存路径', roPath));
   s.appendChild(frow(
     '自动下载', w(mkSelect(boolOpts, d.autoDownload ? 'True' : 'False', v => write('down_list', 'auto_download', v)), 120),
     '自动解压', w(mkSelect(boolOpts, d.autoUnzip ? 'True' : 'False', v => write('down_list', 'auto_unzip', v)), 120)));
@@ -66,14 +72,12 @@ async function renderSettings() {
 
   // 代理（桌面端：开关 / 类型 / 主机 / 端口 同一行，只有第一个有标签）
   s = el('div', 'sec'); s.appendChild(helpHeading('代理', '14.1'));
-  const proxyHost = grow(mkInput(d.proxy.host, v => write('proxy', 'host', v)));
-  proxyHost.placeholder = '主机';
-  const proxyPort = w(mkInput(d.proxy.port, v => write('proxy', 'port', v)), 80);
-  proxyPort.placeholder = '端口';
+  // 只读（请在桌面端修改）：代理能看到并改写程序的全部明文流量
   s.appendChild(frow(
-    '开启', w(mkSelect(boolOpts, d.proxy.open ? 'True' : 'False', v => write('proxy', 'openproxy', v)), 120),
-    w(mkSelect([['http', 'http'], ['https', 'https'], ['socks5', 'socks5']], d.proxy.type, v => write('proxy', 'type', v)), 100),
-    proxyHost, proxyPort));
+    '开启', w(el('div', 'ro', d.proxy.open ? '开启' : '关闭'), 120),
+    w(el('div', 'ro', d.proxy.type || ''), 100),
+    grow(el('div', 'ro', d.proxy.host ? `${d.proxy.host}:${d.proxy.port}` : '未设置'))));
+  s.appendChild(el('div', 'note', '代理请在桌面端修改'));
   host.appendChild(s);
 
   // Debrid-Link（桌面端：API Key 与「测试」同一行）
@@ -130,6 +134,7 @@ async function renderSettings() {
 
   // 媒体库（可管理：新建/删除、加/移除文件夹、扫描导入）
   await renderMediaLibSection(host);
+  if (gone()) return;
 
   // 图床存储：作品卡封面改由图床直供。媒体库多放在 HDD 上，翻一页卡片要逐张唤醒磁盘随机读，
   // 封面搬到图床后浏览器直接向图床要 ?w= 缩略图，本机硬盘只在真正播放作品时才转。
@@ -140,20 +145,16 @@ async function renderSettings() {
   s.appendChild(frow(
     '启用', w(mkSelect(boolOpts, d.imageHost.enabled ? 'True' : 'False', v => write('image_host', 'enabled', v)), 120),
     '项目', ihProj));
-  const ihUrl = grow(mkInput(d.imageHost.baseUrl, v => write('image_host', 'base_url', v)));
-  ihUrl.placeholder = 'http://192.168.1.5:9990';
-  s.appendChild(frow('服务地址', ihUrl));
-  // Token 同 debrid：不回传明文，留空表示不修改
-  const ihToken = grow(mkInput('', v => { if (v) write('image_host', 'token', v); }));
-  ihToken.type = 'password';
-  ihToken.placeholder = d.imageHost.tokenSet ? '已设置（留空则不修改）' : '未设置';
+  // 服务地址与 Token 只读（请在桌面端修改）：地址能改的话，已存的 Token 会随每次上传发给新地址
+  s.appendChild(frow('服务地址', grow(el('div', 'ro', d.imageHost.baseUrl || '未设置'))));
+  const ihToken = grow(el('div', 'ro', d.imageHost.tokenSet ? '已设置' : '未设置'));
   const ihTest = el('button', 'icon-btn', '测试连接');
   const ihSync = el('button', 'icon-btn', '迁移封面');
   const ihRes = el('span', 'tres');
-  // 三个值都从输入框现取：设置页是失焦即存的，刚输入的值可能还没写完库
+  // 项目从输入框现取（失焦即存，刚输入的值可能还没写完库）；地址与 Token 由服务端用已存的值
   ihTest.onclick = async () => {
     ihRes.style.color = ''; ihRes.textContent = '测试中…';
-    const r = await apiPost('/api/imagehost/test', { baseUrl: ihUrl.value.trim(), project: ihProj.value.trim(), token: ihToken.value.trim() });
+    const r = await apiPost('/api/imagehost/test', { project: ihProj.value.trim() });
     ihRes.textContent = r.ok ? `✓ 已连接（图床现有 ${r.count} 张）` : `✗ ${r.error || '连接失败'}`;
     ihRes.style.color = r.ok ? '#4ade80' : '#f87171';
   };
@@ -174,24 +175,23 @@ async function renderSettings() {
   host.appendChild(s);
 }
 
-// 图床迁移状态轮询：迁移中每 1.5s 刷新，结束或离开设置页即停（同扫描状态的做法）
-let _imgHostPoll = null;
+// 图床迁移状态轮询：迁移中每 1.5s 刷新（上一轮回来才排下一轮、页面在后台不请求），结束或离开设置页即停（同扫描状态的做法）
+let _imgHostPoll = null;   // visiblePoll 返回的 stop 函数
 function pollImageHost() {
-  const tick = async () => {
+  if (_imgHostPoll) _imgHostPoll();
+  _imgHostPoll = visiblePoll(async () => {
     const box = $('imgHostStatus');
-    if (!box || !document.body.contains(box)) { if (_imgHostPoll) { clearInterval(_imgHostPoll); _imgHostPoll = null; } return; }
-    let s; try { s = await api('/api/imagehost/status'); } catch (e) { return; }
+    if (!box || !box.isConnected) return false;
+    let s; try { s = await api('/api/imagehost/status'); } catch (e) { return e.message !== 'unauth'; }
+    if (!box.isConnected) return false;
     // 常驻提示（已迁移/待迁移）由服务端给，桌面端共用同一句文案
     box.textContent = s.running ? '⏳ 迁移中 ' + s.status : (s.status ? '✓ ' + s.status : s.idle);
-    if (!s.running && _imgHostPoll) { clearInterval(_imgHostPoll); _imgHostPoll = null; }
-  };
-  if (_imgHostPoll) clearInterval(_imgHostPoll);
-  tick();
-  _imgHostPoll = setInterval(tick, 1500);
+    return !!s.running;
+  }, 1500);
 }
 
 // ---------- 媒体库管理（设置页内）----------
-let _libScanPoll = null;
+let _libScanPoll = null;   // visiblePoll 返回的 stop 函数
 async function renderMediaLibSection(host) {
   const sec = el('div', 'sec'); sec.appendChild(helpHeading('媒体库', '3'));
   const bar = el('div', 'toolbar inline');
@@ -260,14 +260,21 @@ async function openLibSettings(name, onClose) {
     const ed = el('button', 'mini', '编辑');
     const rm = el('button', 'mini danger', '移除');
     ed.onclick = async () => {
-      const to = ((await sub(() => uiPrompt('', f, '编辑文件夹'))) || '').trim();
+      // 只改记录、不搬文件：用于盘符 / 挂载点变了、文件已经在新位置的情况（服务端会抽查新位置下有没有原来的作品）
+      const to = ((await sub(() => uiPrompt('只修改路径记录，不会移动文件。请先把作品文件夹移到新位置，再在这里填新路径。', f, '编辑文件夹'))) || '').trim();
       if (to && to !== f) {
         const r = await apiPost('/api/lib/editfolder', { name: l.name, folder: f, to });
         if (r.error) await uiAlert(r.error);
       }
       reopen(l.name);
     };
-    rm.onclick = async () => { await apiPost('/api/lib/removefolder', { name: l.name, folder: f }); reopen(l.name); };
+    rm.onclick = async () => {
+      if (!await sub(() => uiConfirm(`从媒体库「${l.name}」移除文件夹？
+${f}
+
+只是不再把它算进这个媒体库，盘上的文件不会删除。`, { okText: '移除', danger: true }))) return;
+      await apiPost('/api/lib/removefolder', { name: l.name, folder: f }); reopen(l.name);
+    };
     const acts = el('div', 'fc-acts'); acts.append(ed, rm);
     const fp = el('div', 'fc-path', f); fp.title = f;
     fc.append(fp, acts); folders.appendChild(fc);
@@ -332,7 +339,13 @@ function libCard(l, refresh) {
     const row = el('div', 'librow');
     const rm = el('button', 'mini danger', '移除');
     row.append(el('span', 'fp', f), rm); card.appendChild(row);
-    rm.onclick = async () => { await apiPost('/api/lib/removefolder', { name: l.name, folder: f }); refresh(); };
+    rm.onclick = async () => {
+      if (!await uiConfirm(`从媒体库「${l.name}」移除文件夹？
+${f}
+
+只是不再把它算进这个媒体库，盘上的文件不会删除。`, { okText: '移除', danger: true })) return;
+      await apiPost('/api/lib/removefolder', { name: l.name, folder: f }); refresh();
+    };
   });
   addF.onclick = async () => {
     const folder = ((await uiPrompt('文件夹路径（本机绝对路径，如 D:\\ASMR）：', '', '添加文件夹')) || '').trim();
@@ -345,16 +358,17 @@ function libCard(l, refresh) {
   del.onclick = async () => { if (await uiConfirm(`确定删除媒体库"${l.name}"吗？\n不会删除本地文件，已导入的作品记录保留。`, { danger: true })) { await apiPost('/api/lib/delete', { name: l.name }); refresh(); } };
   return card;
 }
-// 扫描状态轮询：进行中时每 1.5s 刷新状态文本，结束或离开设置页即停
+// 扫描状态轮询：进行中时每 1.5s 刷新状态文本（上一轮回来才排下一轮、页面在后台不请求），
+// 结束、离开设置页、或状态行所在的媒体库设置弹框已关掉（#modal 收起后框里的节点还在，要看 .show）即停
 function pollScan() {
-  const tick = async () => {
+  const alive = box => box && box.isConnected && (!box.closest('#modal') || $('modal').classList.contains('show'));
+  if (_libScanPoll) _libScanPoll();
+  _libScanPoll = visiblePoll(async () => {
     const box = $('libScanStatus');
-    if (!box || !document.body.contains(box)) { if (_libScanPoll) { clearInterval(_libScanPoll); _libScanPoll = null; } return; }
-    let s; try { s = await api('/api/lib/scanstatus'); } catch (e) { return; }
+    if (!alive(box)) return false;
+    let s; try { s = await api('/api/lib/scanstatus'); } catch (e) { return e.message !== 'unauth'; }
+    if (!alive(box)) return false;
     if (s.status) { box.style.display = ''; box.textContent = (s.scanning ? '⏳ ' : '✓ ') + s.status; }
-    if (!s.scanning && _libScanPoll) { clearInterval(_libScanPoll); _libScanPoll = null; }
-  };
-  if (_libScanPoll) clearInterval(_libScanPoll);
-  tick();
-  _libScanPoll = setInterval(tick, 1500);
+    return !!s.scanning;
+  }, 1500);
 }

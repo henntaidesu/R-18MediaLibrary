@@ -209,7 +209,8 @@ public static class EhentaiApi
         {
             if (_client != null && _clientKey == key)
                 return _client;
-            _client?.Dispose();
+            // 旧客户端只丢引用、不 Dispose：别的线程可能正拿着它解析图片页，Dispose 会让那些请求当场失败；
+            // 没人引用后由 GC 回收
             _client = Http.CreateClient(TimeSpan.FromSeconds(30));
             _clientKey = key;
             return _client;
@@ -221,8 +222,7 @@ public static class EhentaiApi
     {
         lock (ClientLock)
         {
-            _client?.Dispose();
-            _client = null;
+            _client = null;   // 不 Dispose，见 Client()
             _clientKey = "";
         }
     }
@@ -256,11 +256,72 @@ public static class EhentaiApi
         }
     }
 
-    /// <summary>站点会按 Referer 与 cookie 判定访问者，两者都要逐请求带上。</summary>
+    /// <summary>
+    /// 站点会按 Referer 与 cookie 判定访问者，两者都要逐请求带上。
+    /// 登录 cookie（ipb_member_id / ipb_pass_hash / igneous）只发给站点自己（e-hentai.org / exhentai.org）：
+    /// 图片多半由志愿者运营的 H@H 节点（*.hath.network、IP:端口）与 ehgt.org 提供，把账号凭据随每张图交给第三方等于泄露账号。
+    /// </summary>
     internal static void ApplyHeaders(HttpRequestMessage request)
     {
-        request.Headers.TryAddWithoutValidation("Cookie", CookieHeader);
+        if (IsSiteUrl(request.RequestUri))
+            request.Headers.TryAddWithoutValidation("Cookie", CookieHeader);
         request.Headers.Referrer = new Uri(Origin + "/");
+    }
+
+    /// <summary>地址是否指向站点本身（表站 / 里站及其子域），只有这些才该带登录 cookie。</summary>
+    internal static bool IsSiteUrl(Uri? uri)
+    {
+        if (uri is not { IsAbsoluteUri: true } || uri.Scheme != Uri.UriSchemeHttps)
+            return false;
+        var host = uri.Host.ToLowerInvariant();
+        return host is "e-hentai.org" or "exhentai.org" ||
+               host.EndsWith(".e-hentai.org", StringComparison.Ordinal) ||
+               host.EndsWith(".exhentai.org", StringComparison.Ordinal);
+    }
+
+    /// <summary>下载线程用：只有目标是站点本身时才给 cookie，图片节点一律不带。</summary>
+    internal static string? CookieHeaderFor(string url) =>
+        Uri.TryCreate(url, UriKind.Absolute, out var u) && IsSiteUrl(u) ? CookieHeader : null;
+
+    // fullimg 的 302 要自己读：自动跟跳转时手写的 Cookie 头会被原样带到 H@H 节点上
+    private static HttpClient? _noRedirectClient;
+    private static string _noRedirectKey = "";
+
+    private static HttpClient NoRedirectClient()
+    {
+        var (proxyOn, proxy) = AppConfig.ReadProxy();
+        var key = proxyOn ? proxy.Address?.ToString() ?? "" : "";
+        lock (ClientLock)
+        {
+            if (_noRedirectClient != null && _noRedirectKey == key)
+                return _noRedirectClient;
+            // 不 Dispose，理由同 Client()
+            _noRedirectClient = Http.CreateClient(TimeSpan.FromSeconds(30), followRedirects: false);
+            _noRedirectKey = key;
+            return _noRedirectClient;
+        }
+    }
+
+    /// <summary>
+    /// 原图链接（fullimg.php，在站点上、要 cookie）先由这里带 cookie 请求一次但不跟跳转：
+    /// 回 302 就把跳转目标（H@H 节点上的原图）交给下载线程，下载时不再带 cookie；
+    /// 其余情况（200 登录页 / 原图直接由站点返回 / 网络错误）照旧交回 fullimg 地址，由下载端的非图片兜底处理。
+    /// </summary>
+    private static async Task<string> ResolveFullImgRedirectAsync(string full)
+    {
+        try
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Get, full);
+            ApplyHeaders(request);
+            using var resp = await NoRedirectClient().SendAsync(request, HttpCompletionOption.ResponseHeadersRead);
+            if ((int)resp.StatusCode is >= 300 and < 400 && resp.Headers.Location is { } loc)
+                return (loc.IsAbsoluteUri ? loc : new Uri(new Uri(full), loc)).AbsoluteUri;
+        }
+        catch (Exception e) when (e is HttpRequestException or TaskCanceledException)
+        {
+            Logger.Warning($"E-Hentai 原图跳转解析失败: {e.Message}");
+        }
+        return full;
     }
 
     /// <summary>
@@ -570,16 +631,32 @@ public static class EhentaiApi
     /// 画廊页一页只列固定张数（站点默认 20），故要按 ?p=0,1,2… 逐页翻，翻到不再出现新页码为止。
     /// 每页同时能抓到缩略图 title 里的「Page N: 原始文件名」，文件名用来定扩展名。
     /// expected 传元数据里的张数，用来提前结束与校验；传 0 则一直翻到没有新内容。
+    ///
+    /// 某一页请求失败会隔几秒重试两次；仍失败且没凑齐 expected 张时返回 null（清单不完整）——
+    /// 调用方不能把半本当整本入队：缺的那些页不会再被补上，作品却会被当成下完入库。
     /// </summary>
-    public static async Task<List<EhImagePage>> GetImagePagesAsync(
+    private const int ListingRetries = 2;
+
+    public static async Task<List<EhImagePage>?> GetImagePagesAsync(
         EhGalleryRef gref, int expected = 0, Action<int>? onProgress = null, int maxPages = 200)
     {
         var pages = new Dictionary<int, EhImagePage>();
         for (var p = 0; p < maxPages; p++)
         {
             var batch = await GetListingPageAsync(gref, p);
+            for (var retry = 1; batch is null && retry <= ListingRetries; retry++)
+            {
+                await Task.Delay(TimeSpan.FromSeconds(3 * retry));
+                batch = await GetListingPageAsync(gref, p);
+            }
             if (batch is null)
-                break;
+            {
+                if (expected > 0 && pages.Count >= expected)
+                    break;
+                Logger.Error($"E-Hentai 画廊 {gref.Gid} 第 {p + 1} 页图片清单重试 {ListingRetries} 次仍失败" +
+                             $"（已取到 {pages.Count}/{(expected > 0 ? expected.ToString() : "?")} 张）");
+                return null;
+            }
 
             var before = pages.Count;
             foreach (var one in batch)
@@ -661,7 +738,7 @@ public static class EhentaiApi
                 var full = System.Net.WebUtility.HtmlDecode(fm.Groups[1].Value);
                 if (full.StartsWith('/'))
                     full = Origin + full;
-                return new EhImageLink(full, name, null);
+                return new EhImageLink(await ResolveFullImgRedirectAsync(full), name, null);
             }
             return new EhImageLink(src, name, null);
         }

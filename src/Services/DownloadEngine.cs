@@ -51,6 +51,21 @@ public static class DownloadEngine
     // 被用户单独"停止"的作品：下载线程检测到后停到断点并退出当前文件，且其分卷置为已暂停('4')不再领取
     private static readonly ConcurrentDictionary<string, byte> PausedWorks = new();
 
+    /// <summary>
+    /// 被删除的作品 → 删除时刻（UTC）。下载循环只认「开始下载之后」的删除，所以删掉又马上重新入队的作品不受影响；
+    /// 旧条目在下次登记时顺手清掉。
+    /// </summary>
+    private static readonly ConcurrentDictionary<string, DateTime> CancelledWorks = new();
+
+    /// <summary>通知正在下载该作品的线程停手并删掉半截文件（作品被删除 / 下载列表被清空时调用）。</summary>
+    internal static void MarkCancelled(string workId)
+    {
+        var now = DateTime.UtcNow;
+        foreach (var kv in CancelledWorks.Where(kv => now - kv.Value > TimeSpan.FromMinutes(10)).ToList())
+            CancelledWorks.TryRemove(kv.Key, out _);
+        CancelledWorks[workId] = now;
+    }
+
     // 因 debrid-link 流量用尽而暂停的网盘：host -> 预计流量重置的 UTC 时间；特殊键 "*" 表示账户总流量用尽
     // （暂停所有论坛源解析）。到期后由流量重置监控线程把对应的已暂停分卷（'2' maxData/maxDataHost）
     // 重新排队（'0'）自动续传。
@@ -62,9 +77,58 @@ public static class DownloadEngine
     // 领取任务与占位需原子进行，避免多个下载线程领到同一条记录
     private static readonly object ClaimLock = new();
 
+    /// <summary>
+    /// 车道级冷却：lane → 可再次请求的 UTC 时间。站点限流（403/429/503、E-Hentai 看图额度）针对的是整个站点，
+    /// 只让撞上的那个线程睡、行却立刻放回队列的话，同车道的其它线程马上又去请求，封锁一直续期。
+    /// 论坛车道不用它：那条车道的直链分属不同网盘，一个网盘限流不该卡住其它网盘（改用行级的 <see cref="RetryNotBefore"/>）。
+    /// </summary>
+    private static readonly ConcurrentDictionary<string, DateTime> LaneCooldown = new();
+
+    /// <summary>
+    /// 行级最早可重试时间：UUID → UTC。失败放回队列的行在此之前不会被领取——
+    /// 以前是「放回队列 + 本线程睡 5 秒」，别的线程当场就把它领走重试，几秒内就能把重试次数用光。
+    /// </summary>
+    private static readonly ConcurrentDictionary<string, DateTime> RetryNotBefore = new();
+
+    /// <summary>普通失败 / 低速后，同一条再次领取前至少等这么久。</summary>
+    private static readonly TimeSpan RetryDelay = TimeSpan.FromSeconds(5);
+
+    /// <summary>空闲多久后下载线程退出（该车道已无待下载的行时）；有新任务时由调度线程重新拉起。</summary>
+    private static readonly TimeSpan WorkerIdleExit = TimeSpan.FromSeconds(30);
+
+    /// <summary>把一条放回队列，并登记它最早何时可以再被领取（先登记再置 '0'，免得别的线程抢在登记之前领走）。</summary>
+    private static void RequeueAfter(string key, TimeSpan delay, int? progress = null)
+    {
+        RetryNotBefore[key] = DateTime.UtcNow + delay;
+        SetStatus(key, "0", progress);
+    }
+
+    /// <summary>整条车道冷却到 until（取已有冷却与新值中较晚者）。</summary>
+    private static void CoolDownLane(string lane, TimeSpan delay)
+    {
+        var until = DateTime.UtcNow + delay;
+        LaneCooldown.AddOrUpdate(lane, until, (_, old) => old > until ? old : until);
+    }
+
     // 正在解压的番号，避免多个分卷同时完成时对同一目录重复解压
     private static readonly object UnzipLock = new();
     private static readonly HashSet<string> Unzipping = [];
+
+    /// <summary>本进程里收尾（解压 / 入库）已经跑完的作品，成功与否都算。见 <see cref="FinalizeSettled"/>。</summary>
+    private static readonly ConcurrentDictionary<string, byte> FinalizeDone = new();
+
+    /// <summary>
+    /// 作品的收尾在本进程里已经跑完（不论成败）、且眼下没有在跑：下载行可以移出下载列表了。
+    /// 解压失败（密码不对 / 包损坏）或移动媒体库失败的作品停在「已下载」，以前下载行会一直挂在列表里；
+    /// 现在照样移出、到「已下载」里看，重试改由启动恢复按 works 行来做（不再依赖下载行，见 Run）。
+    /// </summary>
+    internal static bool FinalizeSettled(string workId)
+    {
+        if (!FinalizeDone.ContainsKey(workId) || UnzipProgress.ContainsKey(workId))
+            return false;
+        lock (UnzipLock)
+            return !Unzipping.Contains(workId);
+    }
 
     // 串行化"移动到媒体库"：一次只移动一个作品，避免多个跨盘移动同时抢占磁盘 IO 互相拖慢
     private static readonly object MoveLock = new();
@@ -108,8 +172,31 @@ public static class DownloadEngine
             Logger.Error($"{workId} 未从 DL API 获取到作品名称，文件夹按 RJ 号命名");
             return workId;
         }
+        // 两部作品同名时不能共用一个目录：文件会混在一起，解压收尾还会删掉对方的包。
+        // 名字已被别的作品占着（库里有别的作品用这个目录名，或缓存里已有同名目录）就带上作品号
+        if (LeafTakenByOtherWork(workId, name) ||
+            (AppConfig.DownloadPath.Length > 0 && Directory.Exists(Path.Combine(AppConfig.DownloadPath, name))))
+            name = $"{name} [{workId}]";
         return name;
     }
+
+    /// <summary>这个目录是不是别的作品的 works.folder。</summary>
+    private static bool OtherWorkOwnsFolder(string workId, string folder)
+    {
+        var full = Path.GetFullPath(folder).TrimEnd('\\', '/');
+        return Convert.ToInt64(Db.Scalar(
+            "SELECT COUNT(*) FROM \"works\" WHERE \"work_id\" != @w AND lower(rtrim(\"folder\", '\\/')) = lower(@f)",
+            ("@w", workId), ("@f", full)) ?? 0L) > 0;
+    }
+
+    /// <summary>别的作品的 works.folder 是否以这个目录名结尾。</summary>
+    private static bool LeafTakenByOtherWork(string workId, string leaf) =>
+        Convert.ToInt64(Db.Scalar(
+            "SELECT COUNT(*) FROM \"works\" WHERE \"work_id\" != @w AND (\"folder\" LIKE @a ESCAPE '!' OR \"folder\" LIKE @b ESCAPE '!')",
+            ("@w", workId), ("@a", "%\\" + EscapeLike(leaf)), ("@b", "%/" + EscapeLike(leaf))) ?? 0L) > 0;
+
+    private static string EscapeLike(string s) =>
+        s.Replace("!", "!!").Replace("%", "!%").Replace("_", "!_");
 
     /// <summary>
     /// 作品的缓存文件夹完整路径（下载与解压都在此进行）。
@@ -122,8 +209,13 @@ public static class DownloadEngine
             "SELECT \"folder\" FROM \"works\" WHERE \"work_id\" = @w", ("@w", workId)) as string;
         if (!string.IsNullOrEmpty(persisted))
             return persisted;
-        return Path.Combine(AppConfig.DownloadPath, FolderLeafName(workId));
+        // 目录名在本进程里只定一次：多个分卷线程同时进来时，后来的那个会看见前一个刚建的目录、
+        // 误以为「同名被占」而另起一个带作品号的目录，作品就被拆成两半
+        var leaf = LeafNames.GetOrAdd(workId, id => new Lazy<string>(() => FolderLeafName(id))).Value;
+        return Path.Combine(AppConfig.DownloadPath, leaf);
     }
+
+    private static readonly ConcurrentDictionary<string, Lazy<string>> LeafNames = new();
 
     /// <summary>把作品的缓存文件夹路径写入作品行（仅在尚未写入时）。</summary>
     public static void PersistWorkFolder(string workId, string path)
@@ -152,6 +244,33 @@ public static class DownloadEngine
         return string.IsNullOrEmpty(fromDb) ? null : fromDb;
     }
 
+    /// <summary>文件路径规范化后是否落在 folder 之内（不含 folder 本身）。</summary>
+    private static bool IsInsideFolder(string path, string folder)
+    {
+        try
+        {
+            var root = Path.GetFullPath(folder).TrimEnd('\\', '/') + Path.DirectorySeparatorChar;
+            return Path.GetFullPath(path).StartsWith(root, StringComparison.OrdinalIgnoreCase);
+        }
+        catch (Exception)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>路径是否正是某个已登记的媒体库文件夹（大小写、末尾分隔符不敏感）。</summary>
+    internal static bool IsRegisteredLibFolder(string folder)
+    {
+        static string Norm(string p)
+        {
+            try { return Path.GetFullPath(p).TrimEnd('\\', '/'); }
+            catch (Exception) { return ""; }
+        }
+        var target = Norm(folder);
+        return target.Length > 0 && AppConfig.ReadMediaLibs()
+            .Any(l => l.Folders.Any(f => f.Length > 0 && string.Equals(Norm(f), target, StringComparison.OrdinalIgnoreCase)));
+    }
+
     private static long FolderSize(string folder)
     {
         long total = 0;
@@ -173,12 +292,20 @@ public static class DownloadEngine
     /// destOverride 非空时直接用它作为目标目录（fanbox 需要 目标库/FANBOX/作家/作品 的多级结构，
     /// 而非默认的"目标库根 + 缓存目录叶子名"）。
     /// </summary>
-    public static string MoveToTargetFolder(string workId, string cacheFolder, string? destOverride = null)
+    public static string MoveToTargetFolder(string workId, string cacheFolder, out bool failed, string? destOverride = null)
     {
+        failed = false;
         var targetRoot = ReadWorkTarget(workId);
         if (string.IsNullOrEmpty(targetRoot) || cacheFolder.Length == 0)
         {
             Logger.Warning($"{workId} 未设置媒体库目标目录，保留在缓存目录: {cacheFolder}");
+            return cacheFolder;
+        }
+        // 目标必须是某个已登记的媒体库文件夹：入队接口的 folder 来自请求体，
+        // 不核对的话作品可以被搬到任意目录（甚至别人的网络共享）
+        if (!IsRegisteredLibFolder(targetRoot))
+        {
+            Logger.Warning($"{workId} 目标目录不是已登记的媒体库文件夹，保留在缓存目录: {targetRoot}");
             return cacheFolder;
         }
         var leaf = Path.GetFileName(Path.TrimEndingDirectorySeparator(cacheFolder));
@@ -186,20 +313,31 @@ public static class DownloadEngine
         if (string.Equals(Path.GetFullPath(dest), Path.GetFullPath(cacheFolder),
                 StringComparison.OrdinalIgnoreCase))
             return cacheFolder;  // 缓存路径就是媒体库目录，无需移动
+        // 媒体库里已有同名目录、而且它是别的作品的：不能像同一作品重下那样先删再搬（那是把另一部作品删掉），
+        // 改用带作品号的目录名
+        if (destOverride == null && Directory.Exists(dest) && OtherWorkOwnsFolder(workId, dest))
+        {
+            var alt = Path.Combine(targetRoot, $"{leaf} [{workId}]");
+            Logger.Warning($"{workId} 媒体库里的同名目录属于别的作品，改放到: {alt}");
+            dest = alt;
+        }
 
         // 串行化：一次只移动一个作品。等锁期间先显示"等待移动"，避免多个跨盘移动同时抢磁盘 IO。
         UnzipProgress[workId] = new UnzipProgressInfo { State = "movewait", Pct = 0 };
         lock (MoveLock)
         {
-            // 跨盘移动是复制+删除，用目标目录已写入字节数 / 源目录总字节数估算进度
+            // 跨盘移动是复制+删除，用已复制字节数 / 源目录总字节数估算进度。
+            // 复制时自己记数（CopyCounter），不再每秒递归遍历目标目录——目标多在 HDD / 网络盘上，
+            // 那一遍遍的目录枚举是在跟复制本身抢 IO
             var total = Math.Max(1, FolderSize(cacheFolder));
+            var counter = new CopyCounter();
             UnzipProgress[workId] = new UnzipProgressInfo { State = "moving", Pct = 0 };
             using var stop = new ManualResetEventSlim(false);
             var monitor = new Thread(() =>
             {
                 while (!stop.Wait(1000))
                 {
-                    var pct = (int)Math.Min(99, FolderSize(dest) * 100 / total);
+                    var pct = (int)Math.Min(99, Interlocked.Read(ref counter.Bytes) * 100 / total);
                     // 移动若已结束，绝不能再写回进度，否则进度条目被"复活"卡在 99%
                     if (stop.IsSet)
                         break;
@@ -209,12 +347,13 @@ public static class DownloadEngine
             monitor.Start();
             try
             {
-                MoveIntoLibraryWithRetry(workId, cacheFolder, dest, targetRoot);
+                MoveIntoLibraryWithRetry(workId, cacheFolder, dest, targetRoot, counter);
             }
             catch (Exception e)
             {
                 Logger.Error(e, "移动到媒体库");
                 Logger.Error($"{workId} 移动到媒体库失败，保留在缓存目录: {cacheFolder}");
+                failed = true;
                 return cacheFolder;
             }
             finally
@@ -237,21 +376,25 @@ public static class DownloadEngine
     /// 重试一下就能连上；直链下载（asmr / fanbox）没有解压那几秒缓冲，下完立刻访问，尤其容易撞上。
     /// 重试用尽仍失败则把异常抛给调用方，由其保留在缓存目录。
     /// </summary>
-    private static void MoveIntoLibraryWithRetry(string workId, string cacheFolder, string dest, string targetRoot)
+    private static void MoveIntoLibraryWithRetry(string workId, string cacheFolder, string dest, string targetRoot,
+        CopyCounter counter)
     {
         for (var attempt = 0; ; attempt++)
         {
             try
             {
+                Interlocked.Exchange(ref counter.Bytes, 0);   // 重试会重新复制一遍，进度从头算
                 // dest 可能带子级目录（fanbox 的 作家/作品），按其父目录建
                 Directory.CreateDirectory(Path.GetDirectoryName(dest) ?? targetRoot);
+                // 能走到这里时源目录一定是完整的（MoveDirectory 只有在复制成功后才删源，且删源失败不抛），
+                // 所以重试时删掉上一轮复制了一半的 dest 再来一遍是安全的
                 if (Directory.Exists(dest))
                 {
                     Logger.Warning($"{workId} 媒体库已存在同名目录，先删除再移动: {dest}");
                     Directory.Delete(dest, true);
                 }
                 Logger.Info($"{workId} 开始移动到媒体库: {dest}");
-                MoveDirectory(cacheFolder, dest);
+                MoveDirectory(cacheFolder, dest, counter);
                 return;
             }
             catch (IOException e) when (attempt < MoveRetryDelays.Length)
@@ -268,27 +411,17 @@ public static class DownloadEngine
     /// <summary>移动失败的重试间隔（毫秒）：够网络盘重新连上，又不至于把收尾拖太久。</summary>
     private static readonly int[] MoveRetryDelays = [2000, 5000, 10000];
 
-    /// <summary>跨盘安全的目录移动：同盘直接 Move，跨盘复制后删除源。</summary>
-    private static void MoveDirectory(string source, string dest)
-    {
-        try
-        {
-            Directory.Move(source, dest);
-        }
-        catch (IOException)
-        {
-            CopyDirectory(source, dest);
-            Directory.Delete(source, true);
-        }
-    }
+    /// <summary>
+    /// 跨盘安全的目录移动：同盘直接 Move，跨盘复制后删除源（删源失败不抛）。
+    /// 实现在 <see cref="FileOps.MoveDirectory"/>，与详情页「移动媒体库」共用；这里只把复制字节数记进 counter。
+    /// </summary>
+    private static void MoveDirectory(string source, string dest, CopyCounter counter) =>
+        FileOps.MoveDirectory(source, dest, n => Interlocked.Add(ref counter.Bytes, n));
 
-    private static void CopyDirectory(string source, string dest)
+    /// <summary>跨盘复制的已复制字节数，进度监控线程读它。</summary>
+    private sealed class CopyCounter
     {
-        Directory.CreateDirectory(dest);
-        foreach (var file in Directory.GetFiles(source))
-            File.Copy(file, Path.Combine(dest, Path.GetFileName(file)), true);
-        foreach (var dir in Directory.GetDirectories(source))
-            CopyDirectory(dir, Path.Combine(dest, Path.GetFileName(dir)));
+        public long Bytes;
     }
 
     /// <summary>
@@ -299,20 +432,32 @@ public static class DownloadEngine
     {
         // 先取文件夹路径再删 works 行，否则删除后无法定位
         var folder = WorkFolderPath(workId);
+        var state = Db.Scalar(
+            "SELECT \"state\" FROM \"works\" WHERE \"work_id\" = @w", ("@w", workId)) as string;
+        // 已入库的作品：works.folder 指的是媒体库里的那份，「重新搜索」只清下载记录，作品与文件一律不动
+        //（以前这里不判路径就递归删目录，还连 works 行一起删，点一下就把库里的作品删没了）
+        var inLibrary = state == "已品悦";
         var removed = false;
-        if (!string.IsNullOrEmpty(folder) && Directory.Exists(folder))
+        if (!inLibrary && !string.IsNullOrEmpty(folder) && IsUnderDownloadCache(folder) && Directory.Exists(folder))
         {
-            try { Directory.Delete(folder, true); } catch (IOException) { }
+            try { Directory.Delete(folder, true); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
             removed = !Directory.Exists(folder);
             Logger.Info($"{workId} 重新搜索，删除已下载文件夹: {folder}");
         }
+        else if (!inLibrary && !string.IsNullOrEmpty(folder) && Directory.Exists(folder))
+        {
+            Logger.Warning($"{workId} 重新搜索：作品目录不在下载缓存目录下，不删除: {folder}");
+        }
         Db.Execute("DELETE FROM \"download_list\" WHERE \"work_id\" = @w", ("@w", workId));
-        // 重新搜索要彻底清除该作品记录，含已完成/已品悦，避免重复或残留
-        Db.Execute("DELETE FROM \"works\" WHERE \"work_id\" = @w", ("@w", workId));
-        Db.Execute("DELETE FROM \"work_genres\" WHERE \"work_id\" = @w", ("@w", workId));
+        if (!inLibrary)
+        {
+            Db.Execute("DELETE FROM \"works\" WHERE \"work_id\" = @w", ("@w", workId));
+            Db.Execute("DELETE FROM \"work_genres\" WHERE \"work_id\" = @w", ("@w", workId));
+        }
         WorkTargetPaths.TryRemove(workId, out _);
         WorkTargetLibs.TryRemove(workId, out _);
         WorkNameCache.TryRemove(workId, out _);
+        LeafNames.TryRemove(workId, out _);
         PausedWorks.TryRemove(workId, out _);
         return removed;
     }
@@ -334,7 +479,7 @@ public static class DownloadEngine
         Db.Execute(
             "UPDATE \"download_list\" SET \"status\" = '0' WHERE \"work_id\" = @w AND \"status\" = '4'",
             ("@w", workId));
-        Start();
+        StartByUser();   // 用户点了「继续」：即使之前全局暂停过也要开始
         Logger.Info($"{workId} 已继续下载");
     }
 
@@ -344,7 +489,9 @@ public static class DownloadEngine
     /// </summary>
     public static void DeleteWork(string workId)
     {
+        using var _snap = DownloadListSnapshot.InvalidateOnExit();
         PausedWorks[workId] = 0;   // 让正在下载该作品的线程停下，避免边删边写
+        MarkCancelled(workId);     // PausedWorks 几毫秒后就移除了，线程卡在读取或限速等待里时看不到；这个标记留得住
         var folder = Db.Scalar(
             "SELECT \"folder\" FROM \"works\" WHERE \"work_id\" = @w", ("@w", workId)) as string;
         var state = Db.Scalar(
@@ -357,19 +504,25 @@ public static class DownloadEngine
             Db.Execute("DELETE FROM \"works\" WHERE \"work_id\" = @w", ("@w", workId));
             Db.Execute("DELETE FROM \"work_genres\" WHERE \"work_id\" = @w", ("@w", workId));
         }
-        if (!string.IsNullOrEmpty(folder) && IsUnderDownloadCache(folder) && Directory.Exists(folder))
+        // 已入库的作品不删目录：下载缓存目录与媒体库重叠（缓存即媒体库、或缓存设在媒体库上级）时，
+        // 「在下载缓存之下」也可能正是媒体库里的那份。真要连文件删，走详情页的「删除作品」
+        if (state != "已品悦" && !string.IsNullOrEmpty(folder) && IsUnderDownloadCache(folder) && Directory.Exists(folder))
         {
-            try { Directory.Delete(folder, true); } catch (IOException) { }
+            try { Directory.Delete(folder, true); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
             Logger.Info($"{workId} 已删除下载缓存目录: {folder}");
         }
         WorkTargetPaths.TryRemove(workId, out _);
         WorkTargetLibs.TryRemove(workId, out _);
         WorkNameCache.TryRemove(workId, out _);
+        LeafNames.TryRemove(workId, out _);
         PausedWorks.TryRemove(workId, out _);
         Logger.Info($"{workId} 已从下载列表删除");
     }
 
-    /// <summary>路径是否位于下载缓存目录下（避免误删已移入媒体库的文件）。</summary>
+    /// <summary>
+    /// 路径是否位于下载缓存目录<b>之下</b>（避免误删已移入媒体库的文件）。
+    /// 等于缓存根目录本身不算——works.folder 异常地等于缓存根时，递归删除会把整个缓存清空。
+    /// </summary>
     private static bool IsUnderDownloadCache(string folder)
     {
         try
@@ -377,8 +530,8 @@ public static class DownloadEngine
             var cache = Path.GetFullPath(AppConfig.DownloadPath)
                 .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
             var full = Path.GetFullPath(folder);
-            return full.StartsWith(cache + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)
-                   || string.Equals(full, cache, StringComparison.OrdinalIgnoreCase);
+            return cache.Length > 0 &&
+                   full.StartsWith(cache + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
         }
         catch (Exception e) when (e is ArgumentException or IOException)
         {
@@ -399,7 +552,7 @@ public static class DownloadEngine
         {
             lock (_lock)
             {
-                _rate = Math.Max(0, bytesPerSec);
+                Interlocked.Exchange(ref _rate, Math.Max(0, bytesPerSec));
                 if (_rate == 0)
                 {
                     _allowance = 0;
@@ -411,7 +564,7 @@ public static class DownloadEngine
         /// <summary>登记本次已下载 n 字节，返回需要 sleep 的毫秒数（计算在锁内，睡眠在锁外）。</summary>
         public int Consume(int nbytes)
         {
-            if (_rate <= 0)
+            if (Interlocked.Read(ref _rate) <= 0)
                 return 0;
             lock (_lock)
             {
@@ -667,6 +820,7 @@ public static class DownloadEngine
 
     /// <summary>
     /// 从队列原子地领取一条属于该车道的待下载任务并立即标记为下载中；无任务返回 null。
+    /// 按 download_list.lane 筛（由 <see cref="FillLanes"/> 补齐），跳过还没到重试时间的行（<see cref="RetryNotBefore"/>）。
     /// FreeHost：论坛源在 debrid-link 不可用时走网盘免费下载，领到的那个网盘的预约位（空串 = 该网盘不支持免费下载）；
     /// 其余情况为 null。非 null 时用完必须 <see cref="FreeHostDownloader.Release"/>。
     /// </summary>
@@ -677,24 +831,28 @@ public static class DownloadEngine
         var free = lane == DownloadLanes.AnimeSharing && FreeHostDownloader.Active;
         lock (ClaimLock)
         {
-            // fanbox 来源的三条车道（pawchive / 官方站 / 谷歌网盘）与 Fantia 的两条（站点 / 谷歌网盘）
-            // SQL 只能筛到来源，余下按 url 在这里细分；其它车道一个来源就是一条车道，取第一行即可。
-            // 免费下载也要逐行看：正在等间隔的网盘跳过，先下别的网盘
-            var split = DownloadLanes.SplitsByUrl(lane) || free;
+            var now = DateTime.UtcNow;
+            foreach (var kv in RetryNotBefore)
+                if (kv.Value <= now)
+                    RetryNotBefore.TryRemove(kv);
+            // 正在等重试的行可能排在最前面，多取这么几行就一定能越过它们；
+            // 免费下载要逐行看网盘是否在等间隔，不设上限
+            var limit = free ? "" : $" LIMIT {RetryNotBefore.Count + 1}";
             var rows = Db.Select(
                 "SELECT \"UUID\", \"work_id\", \"url\", \"source\", \"sub_path\", \"account\" FROM \"download_list\" " +
-                $"WHERE \"status\" = '0' AND {DownloadLanes.SourceFilter(lane)} ORDER BY rowid" + (split ? "" : " LIMIT 1"));
+                "WHERE \"status\" = '0' AND \"lane\" = @l ORDER BY rowid" + limit, ("@l", lane));
             string? freeHost = null;
             var row = rows?.FirstOrDefault(r =>
             {
-                var url = r[2] as string ?? "";
-                if (free)
-                    return FreeHostDownloader.TryReserve(url, out freeHost);
-                return !split || DownloadLanes.LaneOf(r[3] as string, url) == lane;
+                if (RetryNotBefore.TryGetValue(r[0] as string ?? "", out var at) && at > now)
+                    return false;
+                // 免费下载：正在等间隔的网盘跳过，先下别的网盘
+                return !free || FreeHostDownloader.TryReserve(r[2] as string ?? "", out freeHost);
             });
             if (row is null)
                 return null;
             var key = row[0] as string ?? "";
+            RetryNotBefore.TryRemove(key, out _);
             // 立即占位，其它线程不会重复领取；同时清除上次解析失败原因
             Db.Execute(
                 "UPDATE \"download_list\" SET \"status\" = '3', \"long\" = '0', \"error\" = NULL WHERE \"UUID\" = @k",
@@ -702,6 +860,33 @@ public static class DownloadEngine
             return (key, row[1] as string ?? "", row[2] as string ?? "",
                 row[3] as string ?? "", row[4] as string ?? "", row[5] as string ?? "", freeHost);
         }
+    }
+
+    /// <summary>
+    /// 给还没有车道的行补上 lane（<see cref="DownloadLanes.LaneOf"/>）。各入队处都不写这一列，
+    /// 由调度线程每轮补一次：新行只有它们几条，走 lane 索引，平时几乎不花什么。
+    /// </summary>
+    private static void FillLanes()
+    {
+        var rows = Db.Select(
+            "SELECT \"url\", \"source\" FROM \"download_list\" WHERE \"lane\" IS NULL OR \"lane\" = ''");
+        if (rows == null || rows.Count == 0)
+            return;
+        using var conn = Db.Open();
+        using var tx = conn.BeginTransaction();
+        using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = "UPDATE \"download_list\" SET \"lane\" = @l WHERE \"url\" = @u";
+        var pl = cmd.Parameters.Add("@l", Microsoft.Data.Sqlite.SqliteType.Text);
+        var pu = cmd.Parameters.Add("@u", Microsoft.Data.Sqlite.SqliteType.Text);
+        foreach (var r in rows)
+        {
+            var url = r[0] as string ?? "";
+            pl.Value = DownloadLanes.LaneOf(r[1] as string, url);
+            pu.Value = url;
+            cmd.ExecuteNonQuery();
+        }
+        tx.Commit();
     }
 
     /// <summary>探测文件总大小；返回 (总字节数, 是否支持 Range)。</summary>
@@ -767,7 +952,18 @@ public static class DownloadEngine
         using (response)
         {
             if (response.StatusCode == HttpStatusCode.RequestedRangeNotSatisfiable)
-                return "done";  // 文件已完整
+            {
+                // 416 = 续传起点超出了文件长度。服务器给了总长（Content-Range: bytes */总长）就核对一下：
+                // 本地正好等于总长才是「已下完」；本地比服务器的大 / 不一样（换了画质、直链对应的文件变了）
+                // 说明手里这份是错的，删掉重下，不能把它标成完成
+                var total = response.Content.Headers.ContentRange?.Length;
+                if (total is null || total == downloaded)
+                    return "done";
+                Logger.Warning($"{filename} 本地已有 {downloaded} 字节，与服务器的 {total} 字节对不上，删除后重新下载");
+                try { File.Delete(filePath); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+                SetStatus(key, "0");
+                return "failed";
+            }
             if (response.StatusCode != HttpStatusCode.OK &&
                 response.StatusCode != HttpStatusCode.PartialContent)
             {
@@ -778,12 +974,10 @@ public static class DownloadEngine
                     return "missing";
                 // 403/429/503 多为站点限流（如 pawchive 前置的 DDoS-Guard）：5 秒一轮的热重试
                 // 只会让封锁一直续期，交由上层改用长冷却再试
+                // （行的去向由上层先登记冷却、再放回队列，见 WorkerLoop 的 throttled 分支）
                 if (response.StatusCode is HttpStatusCode.Forbidden or HttpStatusCode.TooManyRequests
                     or HttpStatusCode.ServiceUnavailable)
-                {
-                    SetStatus(key, "0");
                     return "throttled";
-                }
                 return "failed";
             }
             // E-Hentai 会把「需要登录」当正常页面回（HTTP 200 + text/html 的登录页），
@@ -813,16 +1007,24 @@ public static class DownloadEngine
             var speedBytes = downloaded;
             DateTime? lowSpeedStart = null;
             var lastDbWrite = DateTime.MinValue;
+            var lastProgress = DateTime.MinValue;
 
             using var stream = response.Content.ReadAsStream();
             using var file = new FileStream(filePath, append ? FileMode.Append : FileMode.Create,
                 FileAccess.Write);
             var buffer = new byte[Chunk];
+            var startedAt = DateTime.UtcNow;
             while (true)
             {
                 if (_stopRequested)
                 {
                     result = "paused";
+                    break;
+                }
+                // 下载途中作品被删除 / 下载列表被清空：停手（不再把文件写完、留下孤儿文件）
+                if (CancelledWorks.TryGetValue(workId, out var cancelledAt) && cancelledAt >= startedAt)
+                {
+                    result = "cancelled";
                     break;
                 }
                 if (PausedWorks.ContainsKey(workId))
@@ -877,21 +1079,37 @@ public static class DownloadEngine
                         }
                     }
                 }
-                DownloadProgress[key] = new DownloadProgressInfo
+                // 界面每秒才轮询一次，没必要每读 64KB 就新建一份进度对象
+                if ((now - lastProgress).TotalMilliseconds >= 250)
                 {
-                    Downloaded = downloaded, Total = totalSize, Speed = speed,
-                };
+                    DownloadProgress[key] = new DownloadProgressInfo
+                    {
+                        Downloaded = downloaded, Total = totalSize, Speed = speed,
+                    };
+                    lastProgress = now;
+                }
                 if (totalSize > 0 && (now - lastDbWrite).TotalSeconds >= 2)
                 {
                     SetStatus(key, "3", (int)(downloaded * 100 / totalSize));
                     lastDbWrite = now;
                 }
             }
+            if (result == "cancelled")
+            {
+                // 行已经删掉了，不回写状态；半截文件一并删掉（目录多半也正在被删）
+                file.Dispose();
+                try { File.Delete(filePath); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+                return result;
+            }
             if (result is "paused" or "slow" or "workpaused")
             {
                 var pct = totalSize > 0 ? (int)(downloaded * 100 / totalSize) : 0;
-                // 单独停止：置为已暂停('4')，不再被领取；全局暂停/低速：置为待下载('0')可续传
-                SetStatus(key, result == "workpaused" ? "4" : "0", pct);
+                // 单独停止：置为已暂停('4')，不再被领取；全局暂停：置为待下载('0')可续传；
+                // 低速：同样放回队列，但隔 RetryDelay 再领，免得别的线程当场接手又是同样的速度
+                if (result == "slow")
+                    RequeueAfter(key, RetryDelay, pct);
+                else
+                    SetStatus(key, result == "workpaused" ? "4" : "0", pct);
                 if (result == "slow")
                     Logger.Warning($"{filename} 速度持续低于 {AppConfig.MinSpeedKb} KB/s，重新排队");
             }
@@ -904,8 +1122,6 @@ public static class DownloadEngine
         string filename, string key, string workId, string? userAgent = null, string? cookie = null,
         string? referer = null, bool expectImage = false)
     {
-        var (totalSize, _) = ProbeSize(client, directUrl, userAgent, cookie, referer);
-
         // 旧版分段下载遗留的元数据：其预分配的整文件内容不可信，连同文件一起清掉后重下
         if (File.Exists(MetaPath(filePath)))
         {
@@ -914,9 +1130,14 @@ public static class DownloadEngine
                 try { File.Delete(filePath); } catch (IOException) { }
         }
 
-        // 已完整下载
-        if (totalSize > 0 && File.Exists(filePath) && new FileInfo(filePath).Length == totalSize)
-            return "done";
+        // 探测大小只为判断「本地这份是不是已经下完」：本地没有文件就不必多发这一次请求
+        // （画廊/插画一件几百张图，探测会让请求数翻倍，E-Hentai 的图片节点还可能把它算进看图额度）
+        if (File.Exists(filePath))
+        {
+            var (totalSize, _) = ProbeSize(client, directUrl, userAgent, cookie, referer);
+            if (totalSize > 0 && new FileInfo(filePath).Length == totalSize)
+                return "done";
+        }
 
         return DownloadSingle(client, directUrl, filePath, filename, key, workId, userAgent, cookie,
             referer, expectImage);
@@ -961,6 +1182,14 @@ public static class DownloadEngine
     private static readonly ConcurrentDictionary<string, int> RetryCounts = new();
 
     /// <summary>
+    /// 同一条被限流（403/429/503）多少轮后停止自动重试。限流冷却不计普通重试次数，
+    /// 但永久性的 403（cookie 过期、赞助档位不够、防盗链头缺失）会每 60 秒重来一次、永不结束，
+    /// N 条这样的行能把一个车道的线程全部占住。10 轮 ≈ 10 分钟以上，够真正的限流解封。
+    /// </summary>
+    private const int MaxThrottleRetries = 10;
+    private static readonly ConcurrentDictionary<string, int> ThrottleCounts = new();
+
+    /// <summary>
     /// 下载失败后的去向：重试次数没用完就放回队列（'0'，断点续传），用完则标记失败（'2' + retryFailed）停下，
     /// 等用户「全部重新解析」。不设上限的话，一个永远下不动的文件会让线程 5 秒一轮地一直空转。
     /// </summary>
@@ -974,8 +1203,8 @@ public static class DownloadEngine
             SetParseFailed(key, RetryFailedError);
             return;
         }
-        Logger.Warning($"{filename} 下载失败，5 秒后第 {n}/{MaxRetries} 次重试");
-        SetStatus(key, "0");
+        Logger.Warning($"{filename} 下载失败，{RetryDelay.TotalSeconds:F0} 秒后第 {n}/{MaxRetries} 次重试");
+        RequeueAfter(key, RetryDelay);
     }
 
     /// <summary>
@@ -985,6 +1214,7 @@ public static class DownloadEngine
     private static void WorkerLoop(string lane)
     {
         using var client = Http.CreateClient(Timeout.InfiniteTimeSpan);
+        var idleSince = DateTime.UtcNow;
         while (true)
         {
             string? key = null;
@@ -995,11 +1225,25 @@ public static class DownloadEngine
                 if (_stopRequested)
                     return;
 
+                // 本车道整体冷却中（站点限流）：谁都不发请求，等冷却结束
+                if (LaneCooldown.TryGetValue(lane, out var coolUntil) && coolUntil > DateTime.UtcNow)
+                {
+                    Thread.Sleep(1000);
+                    idleSince = DateTime.UtcNow;
+                    continue;
+                }
+
                 var claimed = ClaimNext(lane);
                 if (claimed is null)
                 {
+                    // 闲了一阵且本车道确实没有待下载的行（不是都在等重试 / 等免费间隔）就退出，
+                    // 有新任务时调度线程会重新拉起（见 Run）
+                    if (DateTime.UtcNow - idleSince > WorkerIdleExit &&
+                        Db.Scalar("SELECT 1 FROM \"download_list\" WHERE \"lane\" = @l AND \"status\" = '0' LIMIT 1",
+                            ("@l", lane)) == null)
+                        return;
                     // 队列空，等待新任务；期间收到暂停信号立即退出
-                    for (var i = 0; i < 100; i++)
+                    for (var i = 0; i < 20; i++)
                     {
                         if (_stopRequested)
                             return;
@@ -1007,6 +1251,7 @@ public static class DownloadEngine
                     }
                     continue;
                 }
+                idleSince = DateTime.UtcNow;
 
                 var (k, workId, url, source, subPath, account, reserved) = claimed.Value;
                 key = k;
@@ -1039,12 +1284,11 @@ public static class DownloadEngine
                     {
                         if (link.Throttled)
                         {
-                            // 本 IP 的看图额度用尽：热重试只会让封锁一直续期，冷却后再来
+                            // 本 IP 的看图额度用尽：热重试只会让封锁一直续期，整条车道冷却后再来
                             Logger.Warning(
                                 $"E-Hentai 看图额度已用尽，冷却 {ThrottleCooldown.TotalSeconds:F0} 秒后重试");
+                            CoolDownLane(lane, ThrottleCooldown);
                             SetStatus(key, "0");
-                            for (var i = 0; i < ThrottleCooldown.TotalSeconds && !_stopRequested; i++)
-                                Thread.Sleep(1000);
                             continue;
                         }
                         Logger.Error($"{workId} E-Hentai 图片页解析失败: {url} ({link.Error})");
@@ -1065,10 +1309,7 @@ public static class DownloadEngine
                         // 连不上站点可以重试；没登录 / 档位不够重试也没用，停下来等用户处理后「全部重新解析」
                         Logger.Error($"{workId} Fantia 下载地址解析失败: {url} ({fantiaError})");
                         if (fantiaError == FantiaApi.FetchError)
-                        {
                             RequeueOrGiveUp(key, url);
-                            Thread.Sleep(5000);
-                        }
                         else
                             SetParseFailed(key, fantiaError);
                         continue;
@@ -1101,14 +1342,15 @@ public static class DownloadEngine
                         ? url.TrimEnd('/').Split('/')[^1].Split('?')[0]
                         : Path.GetFileName(subPath);
                 }
-                else if (!IsDebridHost(url))
+                // 已占到免费下载预约位的链接直接走免费下载：katfile 的 .co / .biz 等后缀 debrid 不收、免费下载却认，
+                // 不能先被「debrid 不支持」拦下
+                else if (freeHost == null && !IsDebridHost(url))
                 {
                     // debrid-link 不支持的网盘：解析不了，直接跳过（不占免费间隔、不白请求一次）。
                     // 与「源站无此文件」一样记为终结，作品其余分卷照常下载入库
                     Logger.Warning($"{workId} debrid-link 不支持该网盘，已跳过: {url}");
                     SetParseFailed(key, HostUnsupportedError);
-                    MarkWorkDownloaded(workId);
-                    FinalizeBySource(workId, source);
+                    SettleWork(workId, source);
                     continue;
                 }
                 else if (freeHost != null)
@@ -1152,10 +1394,18 @@ public static class DownloadEngine
                 var downloadPath = WorkFolderPath(workId);
                 // 首个分卷处理时落库缓存目录，保证后续分卷、重启续传后的解压/入库都用同一目录
                 PersistWorkFolder(workId, downloadPath);
-                // 站点源保留作品内子目录结构/文件名；论坛源扁平落盘
+                // 站点源保留作品内子目录结构/文件名；论坛源扁平落盘。
+                // 论坛源的文件名来自 debrid / 网盘（上传者可控，Linux 上的网盘允许名字里有 \ 与 ..），
+                // 必须净化成单段文件名，否则 ..\..\…\Startup\a.bat 或绝对路径就能写到作品目录以外
                 var filePath = keepsSubPath && !string.IsNullOrEmpty(subPath)
                     ? Path.Combine(downloadPath, subPath.Replace('/', Path.DirectorySeparatorChar))
-                    : Path.Combine(downloadPath, filename);
+                    : Path.Combine(downloadPath, FanboxService.SanitizeSegment(filename));
+                if (!IsInsideFolder(filePath, downloadPath))
+                {
+                    Logger.Error($"{workId} 文件落点不在作品目录内，已拒绝: {filePath}");
+                    SetParseFailed(key, "badPath");
+                    continue;
+                }
                 Directory.CreateDirectory(Path.GetDirectoryName(filePath) ?? downloadPath);
 
                 // pawchive 的防护网关会拦截浏览器 UA 的请求，取附件须换成中性 UA（见 PawchiveApi.UserAgent）；
@@ -1166,7 +1416,8 @@ public static class DownloadEngine
                 var userAgent = source == FanboxService.SourceName && !isDrive && !isFanboxOfficial
                     ? PawchiveApi.UserAgent : null;
                 // E-Hentai 的原图走站点自己的 fullimg 接口，要带登录 cookie（里站更是整站都要）
-                var cookie = isEhentai ? EhentaiApi.CookieHeader
+                // （只发给站点本身；图片多由第三方 H@H 节点提供，那边一律不带，见 EhentaiApi.ApplyHeaders）
+                var cookie = isEhentai ? EhentaiApi.CookieHeaderFor(directUrl)
                     : isFanboxOfficial ? FanboxOfficialApi.CookieHeader : null;
                 // pixiv 的图片服务器带防盗链：没有 pixiv 的 Referer 一律 403（与 cookie 无关，
                 // 匿名也能取图，只要带上它）
@@ -1207,14 +1458,28 @@ public static class DownloadEngine
                 }
                 if (result == "paused")
                     return;  // 全局暂停：部分文件保留在磁盘上，下次从断点续传
-                if (result == "workpaused")
-                    continue;  // 单独停止该作品：保留断点，本线程继续领取其它作品的任务
+                if (result is "workpaused" or "cancelled")
+                    continue;  // 单独停止 / 已删除：本线程继续领取其它作品的任务
                 if (result == "throttled")
                 {
-                    Logger.Warning($"{filename} 被站点限流，冷却 {ThrottleCooldown.TotalSeconds:F0} 秒后重试");
-                    // 分段睡眠，保证暂停请求仍能及时响应
-                    for (var i = 0; i < ThrottleCooldown.TotalSeconds && !_stopRequested; i++)
-                        Thread.Sleep(1000);
+                    var tn = ThrottleCounts.AddOrUpdate(key, 1, (_, c) => c + 1);
+                    if (tn > MaxThrottleRetries)
+                    {
+                        ThrottleCounts.TryRemove(key, out _);
+                        Logger.Error($"{filename} 连续 {MaxThrottleRetries} 轮被站点拒绝（403/429/503），停止自动重试" +
+                                     "（检查登录 / 赞助档位后可「全部重新解析」再试）");
+                        SetParseFailed(key, RetryFailedError);
+                        continue;
+                    }
+                    Logger.Warning($"{filename} 被站点限流，冷却 {ThrottleCooldown.TotalSeconds:F0} 秒后重试（{tn}/{MaxThrottleRetries}）");
+                    // 站点车道整条冷却（同站的其它线程也停手）；论坛车道的直链分属不同网盘，只让这一条等
+                    if (lane == DownloadLanes.AnimeSharing)
+                        RequeueAfter(key, ThrottleCooldown);
+                    else
+                    {
+                        CoolDownLane(lane, ThrottleCooldown);
+                        SetStatus(key, "0");
+                    }
                     continue;
                 }
                 if (result == "notimage")
@@ -1238,28 +1503,24 @@ public static class DownloadEngine
                     {
                         Logger.Warning($"{filename} 源站不存在（HTTP 404/410），跳过该文件");
                         SetParseFailed(key, SkippedError);
-                        MarkWorkDownloaded(workId);
-                        FinalizeBySource(workId, source);   // 最后一个文件被跳过时同样要收尾
+                        SettleWork(workId, source);   // 最后一个文件被跳过时同样要收尾
                         continue;
                     }
                     // 论坛源的直链是 debrid-link 现场解析出来的，404 多为解析结果过期；
                     // 重新领取会重新解析，因此仍按普通失败重试
                     RequeueOrGiveUp(key, filename);
-                    Thread.Sleep(5000);
                     continue;
                 }
+                // 失败 / 低速的行已登记了最早重试时间（RetryNotBefore），本线程不必干等，直接去领下一条
                 if (result == "failed")
                 {
                     RequeueOrGiveUp(key, filename);
-                    Thread.Sleep(5000);
                     continue;
                 }
                 if (result == "slow")
-                {
-                    Thread.Sleep(5000);
                     continue;
-                }
                 RetryCounts.TryRemove(key, out _);
+                ThrottleCounts.TryRemove(key, out _);
 
                 // E-Hentai：站点投递的格式与它登记的原始文件名常常对不上（.png 原图被转成
                 // WebP 等），扩展名以刚下下来的内容为准再核一次
@@ -1273,8 +1534,7 @@ public static class DownloadEngine
                     // 疑惑画质为何偏低。status 仍是 '1'（已完成），只借 error 列记来源。
                     Db.Execute("UPDATE \"download_list\" SET \"error\" = @e WHERE \"UUID\" = @k",
                         ("@e", ThumbError), ("@k", key));
-                MarkWorkDownloaded(workId);
-                FinalizeBySource(workId, source);
+                SettleWork(workId, source);
             }
             catch (Exception e)
             {
@@ -1284,6 +1544,7 @@ public static class DownloadEngine
                     DownloadProgress.TryRemove(key, out _);
                     RequeueOrGiveUp(key, key);  // 重新排队，下次从断点继续（同样计入重试次数）
                 }
+                // 意外异常（多半是数据库 / 磁盘出错）：本线程歇一下，别在同一个错误上空转
                 Thread.Sleep(5000);
             }
             finally
@@ -1374,24 +1635,66 @@ public static class DownloadEngine
             {
                 var stuckId = row[0] as string ?? "";
                 Logger.Info($"{stuckId} 分卷已全部下载但未完成入库，重新触发收尾");
-                MarkWorkDownloaded(stuckId);
-                FinalizeBySource(stuckId, row[1] as string ?? "");
+                SettleWork(stuckId, row[1] as string ?? "");
             }
+
+        // 下载行已移出列表、但收尾没成（解压失败 / 移动媒体库失败）而停在「已下载」的作品：
+        // 作品目录还在下载缓存里就再收一次尾（补了解压密码、网络盘连上了就能成）
+        var orphans = Db.Select("""
+            SELECT w."work_id", w."source", w."folder" FROM "works" w
+            WHERE w."state" = '已下载' AND IFNULL(w."folder", '') != ''
+            AND NOT EXISTS (SELECT 1 FROM "download_list" d WHERE d."work_id" = w."work_id")
+            """);
+        foreach (var row in orphans ?? [])
+        {
+            var id = row[0] as string ?? "";
+            var folder = row[2] as string ?? "";
+            if (id.Length == 0 || !IsUnderDownloadCache(folder) || !Directory.Exists(folder))
+                continue;
+            Logger.Info($"{id} 停在「已下载」、仍在下载缓存目录里，重新触发收尾");
+            FinalizeBySource(id, row[1] as string ?? "");
+        }
 
         // 流量重置监控线程：网盘流量用尽暂停后，到重置时间自动把暂停分卷重新排队续传
         new Thread(TrafficResetLoop) { IsBackground = true, Name = "traffic-reset-monitor" }.Start();
 
         // 每个下载源一组线程，各领各的队列：不同站点之间并行下载，互不排队。
-        // 线程数设置是「每个下载源」的并发数；总带宽仍受全局限速约束
-        var workers = new List<Thread>();
-        foreach (var (lane, _) in DownloadLanes.All)
-            for (var i = 0; i < AppConfig.DownloadProcesses; i++)
+        // 线程数设置是「每个下载源」的并发数；总带宽仍受全局限速约束。
+        // 线程按需拉起：只给有待下载行的车道开线程，空下来的线程自己退出（见 WorkerLoop），
+        // 不再让八条车道常年各挂一组线程轮询数据库。调度每 2 秒一轮，也顺带用上改过的线程数设置
+        var workers = new Dictionary<string, List<Thread>>();
+        var serial = 0;
+        while (!_stopRequested)
+        {
+            try
             {
-                var thread = new Thread(() => WorkerLoop(lane)) { IsBackground = true, Name = $"download-{lane}-{i}" };
-                thread.Start();
-                workers.Add(thread);
+                FillLanes();
+                var busy = Db.Select("SELECT DISTINCT \"lane\" FROM \"download_list\" WHERE \"status\" = '0'");
+                var want = Math.Max(1, AppConfig.DownloadProcesses);
+                foreach (var r in busy ?? [])
+                {
+                    if (r[0] is not string lane || lane.Length == 0)
+                        continue;
+                    if (!workers.TryGetValue(lane, out var list))
+                        workers[lane] = list = [];
+                    list.RemoveAll(t => !t.IsAlive);
+                    while (list.Count < want)
+                    {
+                        var thread = new Thread(() => WorkerLoop(lane))
+                            { IsBackground = true, Name = $"download-{lane}-{serial++}" };
+                        thread.Start();
+                        list.Add(thread);
+                    }
+                }
             }
-        foreach (var thread in workers)
+            catch (Exception e)
+            {
+                Logger.Error(e, "下载调度");
+            }
+            for (var i = 0; i < 20 && !_stopRequested; i++)
+                Thread.Sleep(100);
+        }
+        foreach (var thread in workers.Values.SelectMany(l => l))
             thread.Join();
     }
 
@@ -1411,8 +1714,13 @@ public static class DownloadEngine
     internal const string HostUnsupportedError = "hostUnsupported";
 
     /// <summary>链接的网盘是否在 debrid-link 支持列表内（列表取不到时用兜底列表）。</summary>
-    private static bool IsDebridHost(string url) =>
-        DebridLinkClient.IsSupported(url, DebridLinkClient.SupportedDomainsAsync().GetAwaiter().GetResult());
+    private static bool IsDebridHost(string url)
+    {
+        var domains = DebridLinkClient.SupportedDomainsAsync().GetAwaiter().GetResult();
+        // 只拿到兜底列表（接口没取到）时不下定论：「网盘不支持」是终结态，会让作品带着缺的分卷去解压入库。
+        // 交给 debrid 去解析，真不支持会以普通解析失败收场，可「全部重新解析」
+        return DebridLinkClient.DomainsAreFallback || DebridLinkClient.IsSupported(url, domains);
+    }
 
     /// <summary>
     /// 分卷"站点没返回图片"标记：响应是 HTML 错误页而非图片，最常见的是 E-Hentai 的原图接口
@@ -1434,33 +1742,41 @@ public static class DownloadEngine
     internal static bool IsThumb(string? error) => error == ThumbError;
 
     /// <summary>
-    /// 作品的分卷是否全部终结：要么下载完成（'1'），要么源站没有而被跳过（'2' + skipped）。
-    /// 被跳过的文件永远不会再变成完成，若仍按"全部为 '1'"判定，缺一个文件就永远不会入库。
-    /// </summary>
-    private static bool AllFilesSettled(string workId)
-    {
-        var pending = Db.Scalar(
-            "SELECT COUNT(*) FROM \"download_list\" WHERE \"work_id\" = @w " +
-            "AND \"status\" != '1' AND NOT (\"status\" = '2' AND IFNULL(\"error\", '') IN (@sk, @hu))",
-            ("@w", workId), ("@sk", SkippedError), ("@hu", HostUnsupportedError));
-        return pending != null && Convert.ToInt64(pending) == 0;
-    }
-
-    /// <summary>
-    /// 可以收尾入库：分卷全部终结，且至少有一个文件真的下到了。
+    /// 可以收尾入库：分卷全部终结——要么下载完成（'1'），要么源站没有而被跳过（'2' + skipped / hostUnsupported）——
+    /// 且至少有一个文件真的下到了。被跳过的文件永远不会再变成完成，若仍按「全部为 '1'」判定，缺一个文件就永远不会入库；
     /// 一个文件都没下成（源站整篇都没归档）的作品不入库，否则媒体库里会凭空多出一个空作品。
+    /// 两个计数一条 SQL 算完：一本几百页的画廊每下完一张都要判一次。
     /// </summary>
     private static bool ReadyToFinalize(string workId)
     {
-        if (!AllFilesSettled(workId))
-            return false;
-        var done = Db.Scalar(
-            "SELECT COUNT(*) FROM \"download_list\" WHERE \"work_id\" = @w AND \"status\" = '1'",
-            ("@w", workId));
-        return done != null && Convert.ToInt64(done) > 0;
+        var row = Db.Select(
+            "SELECT SUM(CASE WHEN \"status\" != '1' AND NOT (\"status\" = '2' AND IFNULL(\"error\", '') IN (@sk, @hu)) " +
+            "THEN 1 ELSE 0 END), SUM(CASE WHEN \"status\" = '1' THEN 1 ELSE 0 END) " +
+            "FROM \"download_list\" WHERE \"work_id\" = @w",
+            ("@w", workId), ("@sk", SkippedError), ("@hu", HostUnsupportedError))?.FirstOrDefault();
+        if (row is null || row[0] is null || row[1] is null)
+            return false;   // 没有任何下载行
+        return Convert.ToInt64(row[0]) == 0 && Convert.ToInt64(row[1]) > 0;
     }
 
-    /// <summary>按来源触发收尾：站点源（asmr / fanbox / fantia / ehentai / pixiv）无压缩包，下完直接入库；论坛源走自动解压。</summary>
+    /// <summary>
+    /// 一个文件终结（完成 / 跳过）后调用：作品的分卷全部终结就把作品行从 下载中 改为 已下载，并按来源触发收尾。
+    /// 「是否全部终结」只判这一次，各 *FinalizeIfDone 不再重复查询。
+    /// </summary>
+    private static void SettleWork(string workId, string source)
+    {
+        if (!ReadyToFinalize(workId))
+            return;  // 还有未终结的分卷，或一个都没下成
+        // 先撤掉上一轮的「收尾已跑完」标记（同一作品重新下载时还留着），再置「已下载」：
+        // 否则 ClearFinished 可能抢在这一轮收尾开始前把下载行清掉（fanbox 收尾还要读下载行里的预览图标记）
+        FinalizeDone.TryRemove(workId, out _);
+        Db.Execute(
+            "UPDATE \"works\" SET \"state\" = '已下载' WHERE \"work_id\" = @w AND \"state\" = '下载中'",
+            ("@w", workId));
+        FinalizeBySource(workId, source);
+    }
+
+    /// <summary>按来源触发收尾（调用方 <see cref="SettleWork"/> 已确认分卷全部终结）：站点源（asmr / fanbox / fantia / ehentai / pixiv）无压缩包，下完直接入库；论坛源走自动解压。</summary>
     private static void FinalizeBySource(string workId, string source)
     {
         switch (source)
@@ -1473,23 +1789,14 @@ public static class DownloadEngine
         }
     }
 
-    /// <summary>该番号的所有任务都终结（下载完成或被跳过）后，作品行状态从 下载中 改为 已下载。</summary>
-    private static void MarkWorkDownloaded(string workId)
-    {
-        if (!ReadyToFinalize(workId))
-            return;  // 还有未终结的分卷，或一个都没下成
-        Db.Execute(
-            "UPDATE \"works\" SET \"state\" = '已下载' WHERE \"work_id\" = @w AND \"state\" = '下载中'",
-            ("@w", workId));
-    }
-
     /// <summary>开启自动解压时，该番号的所有任务都下载完成后在后台线程解压（每个番号只解压一次）。</summary>
     private static void AutoUnzipIfDone(string workId)
     {
         if (!AppConfig.AutoUnzip)
+        {
+            FinalizeDone[workId] = 0;   // 不解压：下完就是终态，没有收尾要等
             return;
-        if (!ReadyToFinalize(workId))
-            return;  // 还有未终结的文件，或一个都没下成（全部被跳过的作品不入库）
+        }
 
         lock (UnzipLock)
         {
@@ -1509,9 +1816,6 @@ public static class DownloadEngine
     /// </summary>
     private static void AsmrFinalizeIfDone(string workId)
     {
-        if (!ReadyToFinalize(workId))
-            return;  // 还有未终结的文件，或一个都没下成（全部被跳过的作品不入库）
-
         lock (UnzipLock)
         {
             if (!Unzipping.Add(workId))
@@ -1529,9 +1833,6 @@ public static class DownloadEngine
     /// </summary>
     private static void FanboxFinalizeIfDone(string workId)
     {
-        if (!ReadyToFinalize(workId))
-            return;  // 还有未终结的文件，或一个都没下成（全部被跳过的作品不入库）
-
         lock (UnzipLock)
         {
             if (!Unzipping.Add(workId))
@@ -1550,9 +1851,6 @@ public static class DownloadEngine
     /// </summary>
     private static void EhentaiFinalizeIfDone(string workId)
     {
-        if (!ReadyToFinalize(workId))
-            return;  // 还有未终结的图片，或一张都没下成（全部被跳过的画廊不入库）
-
         lock (UnzipLock)
         {
             if (!Unzipping.Add(workId))
@@ -1581,6 +1879,7 @@ public static class DownloadEngine
             UnzipProgress.TryRemove(workId, out _);
             lock (UnzipLock)
                 Unzipping.Remove(workId);
+            FinalizeDone[workId] = 0;   // 收尾跑完了（成没成都算）：下载行可以移出列表了，见 FinalizeSettled
         }
     }
 
@@ -1592,9 +1891,6 @@ public static class DownloadEngine
     /// </summary>
     private static void PixivFinalizeIfDone(string workId)
     {
-        if (!ReadyToFinalize(workId))
-            return;  // 还有未终结的文件，或一个都没下成（全部被跳过的作品不入库）
-
         lock (UnzipLock)
         {
             if (!Unzipping.Add(workId))
@@ -1623,6 +1919,7 @@ public static class DownloadEngine
             UnzipProgress.TryRemove(workId, out _);
             lock (UnzipLock)
                 Unzipping.Remove(workId);
+            FinalizeDone[workId] = 0;   // 收尾跑完了（成没成都算）：下载行可以移出列表了，见 FinalizeSettled
         }
     }
 
@@ -1635,7 +1932,7 @@ public static class DownloadEngine
             // 解不开也照样往下走，只是压缩包原样留在作品目录里。
             var folder = WorkFolderPath(workId);
             if (AppConfig.AutoUnzip && UnzipService.GetAllArchiveFiles(folder).Count > 0)
-                ExtractWithProgress(workId, folder, () => UnzipService.ExtractArchivesInPlace(workId, folder));
+                ExtractWithProgress(workId, folder, () => UnzipService.ExtractArchivesInPlace(workId, folder), inPlace: true);
             FanboxService.FinalizeIntoLibrary(workId);
         }
         catch (Exception e)
@@ -1647,6 +1944,7 @@ public static class DownloadEngine
             UnzipProgress.TryRemove(workId, out _);
             lock (UnzipLock)
                 Unzipping.Remove(workId);
+            FinalizeDone[workId] = 0;   // 收尾跑完了（成没成都算）：下载行可以移出列表了，见 FinalizeSettled
         }
     }
 
@@ -1672,6 +1970,7 @@ public static class DownloadEngine
             UnzipProgress.TryRemove(workId, out _);
             lock (UnzipLock)
                 Unzipping.Remove(workId);
+            FinalizeDone[workId] = 0;   // 收尾跑完了（成没成都算）：下载行可以移出列表了，见 FinalizeSettled
         }
     }
 
@@ -1687,33 +1986,58 @@ public static class DownloadEngine
             UnzipProgress.TryRemove(workId, out _);
             lock (UnzipLock)
                 Unzipping.Remove(workId);
+            FinalizeDone[workId] = 0;   // 收尾跑完了（成没成都算）：下载行可以移出列表了，见 FinalizeSettled
         }
     }
 
-    /// <summary>跑一段解压逻辑，期间用独立线程按解压产出量估算进度写入 UnzipProgress。</summary>
-    private static void ExtractWithProgress(string workId, string folder, Action extract)
+    /// <summary>
+    /// 跑一段解压逻辑，期间用独立线程按解压产出量估算进度写入 UnzipProgress。
+    /// 进度 = 本次新产出的量 / 压缩包总大小：作品目录里开始前就有的文件不算（记基线减掉）——
+    /// fanbox 作品目录里本来就摊着整篇已下载的图片，不减的话一开始解压就显示 99%。
+    /// </summary>
+    /// <param name="inPlace">
+    /// 就地解压（<see cref="UnzipService.ExtractArchivesInPlace"/>）：包先解到中转目录 .unzip_tmp 再搬进根目录，
+    /// 只量中转目录（不必每次递归统计摊满图片的整个作品目录），中转目录被搬空时把上一次量到的大小累进已完成量。
+    /// </param>
+    private static void ExtractWithProgress(string workId, string folder, Action extract, bool inPlace = false)
     {
         long total = 0;
         foreach (var f in UnzipService.GetAllArchiveFiles(folder))
             try { total += new FileInfo(f).Length; } catch (IOException) { }
         if (total == 0)
             total = 1;
+        var baseline = inPlace ? 0 : UnzipService.ExtractedSize(folder);
+        var tmp = Path.Combine(folder, UnzipService.TempDirName);
 
         using var stop = new ManualResetEventSlim(false);
         var monitor = new Thread(() =>
         {
-            while (!stop.Wait(1000))
+            long drained = 0, lastTmp = 0;   // 就地解压：已搬进根目录的量、中转目录上次量到的大小
+            var shown = 0;                   // 只进不退：换包 / 搬走的瞬间量到的值会往回掉
+            // 2 秒量一次：递归统计目录并不便宜，进度条也不需要更细
+            while (!stop.Wait(2000))
             {
                 if (UnzipProgress.TryGetValue(workId, out var current)
                     && current.State is "moving" or "movewait")
                     continue;  // 已进入等待移动/移动阶段，进度改由移动逻辑维护
                 if (!Directory.Exists(folder))
                     continue;  // 解压完成后已移动到媒体库，保持上次进度直到解压线程收尾
-                var pct = (int)Math.Min(99, UnzipService.ExtractedSize(folder) * 100 / total);
+                long produced;
+                if (inPlace)
+                {
+                    var now = UnzipService.ExtractedSize(tmp, includeArchives: true);
+                    if (now < lastTmp)
+                        drained += lastTmp;   // 中转目录被搬空（或换下一个包）：上一批算解完
+                    lastTmp = now;
+                    produced = drained + now;
+                }
+                else
+                    produced = Math.Max(0, UnzipService.ExtractedSize(folder) - baseline);
+                shown = Math.Max(shown, (int)Math.Min(99, produced * 100 / total));
                 // 解压流程若已收尾，不能把弹出的条目再写回去
                 if (stop.IsSet)
                     break;
-                UnzipProgress[workId] = new UnzipProgressInfo { State = "extracting", Pct = pct };
+                UnzipProgress[workId] = new UnzipProgressInfo { State = "extracting", Pct = shown };
             }
         }) { IsBackground = true, Name = $"unzip-mon-{workId}" };
 
@@ -1735,16 +2059,40 @@ public static class DownloadEngine
     /// <summary>启动后台下载线程；已在运行时不重复启动，返回是否新启动。</summary>
     public static bool Start()
     {
-        if (IsRunning)
-            return false;
-        _stopRequested = false;
-        _mainThread = new Thread(Run) { IsBackground = true, Name = "download-main" };
-        _mainThread.Start();
-        return true;
+        // 检查与赋值必须原子：UI、Web 请求、各监控的入队线程会同时调进来，
+        // 两个 Run() 一起跑时后一个会把前一组线程正在下载的行（status=3）重置成待下载，同一个文件被两个线程写
+        lock (StartLock)
+        {
+            // 用户点了「暂停下载」：后台入队（监控、自动下载…）不能把它悄悄恢复，等用户自己点「开始下载」
+            if (_userPaused || IsRunning)
+                return false;
+            _stopRequested = false;
+            _mainThread = new Thread(Run) { IsBackground = true, Name = "download-main" };
+            _mainThread.Start();
+            return true;
+        }
     }
 
+    private static readonly object StartLock = new();
+
     /// <summary>请求暂停下载：当前文件停到断点后线程退出，再次开始时续传。</summary>
-    public static void Stop() => _stopRequested = true;
+    /// <summary>用户手动暂停（下载页「暂停下载」）：之后只有 <see cref="StartByUser"/> 能重新开始。</summary>
+    public static void Stop()
+    {
+        _userPaused = true;
+        _stopRequested = true;
+    }
+
+    /// <summary>用户明确要开始（「开始下载」、单个作品「继续」/「重新解析」）：解除手动暂停再启动。</summary>
+    public static bool StartByUser()
+    {
+        _userPaused = false;
+        return Start();
+    }
+
+    /// <summary>是否处于用户手动暂停状态（进程内有效，重启后按「自动下载」设置决定）。</summary>
+    public static bool UserPaused => _userPaused;
+    private static volatile bool _userPaused;
 
     public static bool StopRequested => _stopRequested;
 

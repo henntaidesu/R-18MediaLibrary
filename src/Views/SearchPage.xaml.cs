@@ -751,7 +751,7 @@ public partial class SearchPage : UserControl
         {
             if (!InAppDialog.Confirm(this,
                     I18n.Format(I18n.Tr("不再监控社团「{name}」？已经下载的作品不受影响。"), ("name", makerId)),
-                    I18n.Tr("确认")))
+                    I18n.Tr("确认"), danger: true))
                 return;
             DlsiteWatchService.Remove(makerId);
             _makerWatched = false;
@@ -864,6 +864,7 @@ public partial class SearchPage : UserControl
         LoadingOverlay.Visibility = Visibility.Visible;
         var generation = _searchGeneration;
         List<AsSearchResult> results;
+        var searchFailed = false;
         try
         {
             // 先取 DL API 作品数据判定类型；音声(SOU)作品判断是否走 asmr.one
@@ -899,7 +900,10 @@ public partial class SearchPage : UserControl
                 LoadingText.Text = I18n.Tr("正在查询…");
             }
 
-            results = await AnimeSharing.SearchWorkAsync(_selectId);
+            // 请求失败与「没搜到」分开提示（失败时 TrySearchWorkAsync 回 null）
+            var found = await AnimeSharing.TrySearchWorkAsync(_selectId);
+            searchFailed = found == null;
+            results = found ?? [];
         }
         finally
         {
@@ -912,7 +916,8 @@ public partial class SearchPage : UserControl
 
         if (results.Count == 0)
         {
-            InAppDialog.Info(this, I18n.Tr("无匹配数据"), I18n.Tr("提示"));
+            InAppDialog.Info(this, searchFailed ? I18n.Tr("AS 论坛搜索失败（网络或站点异常），请稍后重试") : I18n.Tr("无匹配数据"),
+                I18n.Tr("提示"));
             if (_fromMaker) ShowMakerPage();
             return;
         }
@@ -1324,7 +1329,8 @@ public partial class SearchPage : UserControl
                 int count;
                 try
                 {
-                    count = (await AnimeSharing.SearchWorkAsync(item.WorkId)).Count;
+                    // 请求失败记 -1（失败），不能当成 0（会进 7 天无结果缓存）
+                    count = (await AnimeSharing.TrySearchWorkAsync(item.WorkId))?.Count ?? -1;
                 }
                 catch (Exception)
                 {
@@ -1559,9 +1565,11 @@ public partial class SearchPage : UserControl
             MarkAsEmpty(item);
             return;
         }
-        List<AsSearchResult> posts;
-        try { posts = await AnimeSharing.SearchWorkAsync(workId); }
-        catch (Exception)
+        // 请求失败（回 null）与「0 条结果」分开：失败记 -1，不进 7 天无结果缓存
+        List<AsSearchResult>? posts;
+        try { posts = await AnimeSharing.TrySearchWorkAsync(workId); }
+        catch (Exception) { posts = null; }
+        if (posts == null)
         {
             AsScanCache.Store(workId, -1);
             if (generation != _makerGeneration)

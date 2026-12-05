@@ -81,7 +81,7 @@ public static class FanboxOfficialApi
         {
             if (_client != null && _clientKey == key)
                 return _client;
-            _client?.Dispose();
+            // 旧客户端只丢引用、不 Dispose：别的线程可能正拿着它取接口/取图，Dispose 会让那些请求当场失败
             _client = Build(TimeSpan.FromSeconds(30));
             _clientKey = key;
             return _client;
@@ -145,8 +145,7 @@ public static class FanboxOfficialApi
     {
         lock (ClientLock)
         {
-            _client?.Dispose();
-            _client = null;
+            _client = null;   // 不 Dispose，见 Client()
             _clientKey = "";
         }
         lock (PagesCache)

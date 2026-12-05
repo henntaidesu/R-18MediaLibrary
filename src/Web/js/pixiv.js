@@ -163,9 +163,12 @@ async function pxFetch(gen, page) {
   q.set('p', page);
   q.set('account', pxAccount);
   let d;
-  try { d = await api('/api/px/search?' + q); } catch (e) { return null; }
+  try { d = await api('/api/px/search?' + q); }
+  catch (e) { if (gen === pxGen && page === 1 && e.message !== 'unauth') showLoadFailed($('pxListPane')); return null; }
   if (gen !== pxGen) return null;
   if (d.error) {
+    // 首页出错整页换成提示；后续页出错就停在已加载的部分，不把网格冲掉
+    if (page > 1) { if (pxPaging) pxPaging.hasMore = false; pxUpdateCount(); return []; }
     const pane = $('pxListPane');
     pane.innerHTML = ''; pane.appendChild(el('div', 'empty', d.error));
     return null;
@@ -181,18 +184,19 @@ async function pxFetch(gen, page) {
 
 // 下拉到底自动加载下一页（站点按页号翻页，每页 60 件）
 function pxSetupPaging(gen, grid, box) {
-  if (!pxPaging || !pxPaging.hasMore) return;
+  const pg = pxPaging;
+  if (!pg || !pg.hasMore) return;
   const sentinel = el('div'); sentinel.style.height = '1px'; box.appendChild(sentinel);
-  pxPaging.io = new IntersectionObserver(async es => {
-    if (!es[0].isIntersecting || pxPaging.loading || !pxPaging.hasMore) return;
-    pxPaging.loading = true;
-    const more = await pxFetch(gen, pxPaging.page + 1);
+  pg.io = pagedObserver(sentinel, async () => {
+    if (pg.loading || !pg.hasMore) return;
+    pg.loading = true;
+    const more = await pxFetch(gen, pg.page + 1);
+    pg.loading = false;
     if (gen !== pxGen) return;
-    if (more && more.length) pxAppend(grid, more);
-    pxPaging.loading = false;
-    if (!pxPaging.hasMore) { pxPaging.io.disconnect(); sentinel.remove(); }
-  }, { rootMargin: '0px' });
-  pxPaging.io.observe(sentinel);
+    if (!more) return false;   // 这页没取到：隔一会儿再试
+    if (more.length) pxAppend(grid, more);
+    if (!pg.hasMore) sentinel.remove();
+  }, () => gen === pxGen && pg.hasMore);
 }
 
 function pxAppend(grid, items) {
@@ -214,6 +218,7 @@ function pxMakeCard(a) {
   const busy = a.state === '下载中' || a.state === '已下载';
   const picked = pxSel.has(a.id);
   const c = el('div', 'card mk' + (done || busy ? ' dim' : '') + (picked ? ' picked' : ''));
+  c.dataset.id = a.id;
 
   const cov = el('div', 'cover');
   if (a.cover) { const img = el('img'); img.loading = 'lazy'; img.src = pxImg(a.cover); cov.appendChild(img); }
@@ -229,7 +234,7 @@ function pxMakeCard(a) {
     const st = el('button', null, done ? '已下载' : a.state); st.disabled = true;
     acts.appendChild(st);
   } else {
-    const selBtn = el('button', picked ? 'primary' : null, picked ? '已选' : '选择');
+    const selBtn = el('button', picked ? 'primary' : null, picked ? '已选' : '选择'); selBtn.dataset.role = 'pick';
     selBtn.onclick = (ev) => { ev.stopPropagation(); pxTogglePick(a.id, c, selBtn); };
     const dlBtn = el('button', 'primary', '下载');
     dlBtn.title = '只下载这一件';
@@ -256,15 +261,15 @@ const pxSelectable = (a) => a.state !== '已品悦' && a.state !== '下载中' &
 function pxSelectAll(on) {
   pxSel = new Set();
   if (on) pxItems.forEach(a => { if (pxSelectable(a)) pxSel.add(a.id); });
-  pxRedrawGrid();
+  // 就地改选中描边与卡内按钮文案，不整格重建
+  const sel = new Set([...pxSel].map(String));   // data-id 是字符串
+  cardMap($('pxGrid')).forEach((c, id) => {
+    const on2 = sel.has(id);
+    c.classList.toggle('picked', on2);
+    const b = c.querySelector('[data-role=pick]');
+    if (b) { b.textContent = on2 ? '已选' : '选择'; b.classList.toggle('primary', on2); }
+  });
   pxUpdateSelInfo();
-}
-
-function pxRedrawGrid() {
-  const grid = $('pxGrid');
-  if (!grid) return;
-  grid.innerHTML = '';
-  pxAppend(grid, pxItems);
 }
 
 function pxUpdateSelInfo() {
@@ -293,7 +298,7 @@ function pxBuildPages(imgs) {
   imgs.forEach((im, i) => {
     const cell = el('div', 'fbpage');
     const img = el('img');
-    img.alt = String(im.index || i + 1);
+    img.alt = String(im.index || i + 1); img.decoding = 'async';
     img.dataset.src = pxImg(im.url);
     // 未加载的格子要留一段高度：整列都塌成 0 高的话会一次性全落进视口，懒加载等于没做
     img.onload = () => { cell.style.minHeight = '0'; };
@@ -321,7 +326,8 @@ async function pxOpenArtwork(a) {
   window.scrollTo(0, 0);
 
   let d;
-  try { d = await api('/api/px/artwork?id=' + enc(a.id) + '&account=' + enc(pxAccount)); } catch (e) { return; }
+  try { d = await api('/api/px/artwork?id=' + enc(a.id) + '&account=' + enc(pxAccount)); }
+  catch (e) { if (gen === pxDetailGen && pxLevel === 'detail' && e.message !== 'unauth') showLoadFailed(box); return; }
   // 期间已返回列表或换了作品就丢弃本次结果
   if (gen !== pxDetailGen || pxLevel !== 'detail') return;
   box.innerHTML = '';
@@ -417,7 +423,8 @@ function pxDownloadOne(id, btn) {
 }
 
 // 选媒体库 → 入队 → 提示 → 就地把入队成功的作品转为「下载中」并取消其选中
-async function pxEnqueue(ids, btn) {
+function pxEnqueue(ids, btn) { return once('pxEnqueue', () => pxEnqueueNow(ids, btn)); }
+async function pxEnqueueNow(ids, btn) {
   if (!ids.length || (btn && btn.disabled)) return;
   let lib = '', folder = '';
   const t = await api('/api/downtargets');
@@ -439,11 +446,14 @@ async function pxEnqueue(ids, btn) {
   if (btn) { btn.textContent = orig; btn.disabled = false; }
   if (!r.ok) { await uiAlert(r.error || '加入下载失败'); return; }
   await uiAlert(`已加入下载：${r.artworks} 件作品 / ${r.files} 个文件` + (r.skipped ? `，跳过 ${r.skipped} 件` : ''));
+  // 只把入队的那几张卡换成「下载中」的样子，其余卡片不动
+  const cards = cardMap($('pxGrid'));
   ids.forEach(id => {
     const it = pxItems.find(x => x.id === id);
     if (it) it.state = '下载中';
     pxSel.delete(id);
+    const c = cards.get(String(id));
+    if (c && it) c.replaceWith(pxMakeCard(it));
   });
-  pxRedrawGrid();
   pxUpdateSelInfo();
 }

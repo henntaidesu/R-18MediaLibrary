@@ -156,7 +156,8 @@ async function fbSearchArtists(kw) {
     : '<div class="empty"><span class="spin"></span> 正在搜索作家…（首次搜索需下载站点作家索引，约 15MB）</div>';
   $('count').textContent = '';
   let d;
-  try { d = await api('/api/fanbox/artists?q=' + enc(kw) + (fbSite ? '&site=' + enc(fbSite) : '')); } catch (e) { return; }
+  try { d = await api('/api/fanbox/artists?q=' + enc(kw) + (fbSite ? '&site=' + enc(fbSite) : '')); }
+  catch (e) { if (gen === fbGen && e.message !== 'unauth') showLoadFailed(box); return; }
   if (gen !== fbGen) return;
   const artists = d.artists || [];
   // 只有一个结果 → 直接进入该作家主页（免去多余一次点击）；「我赞助/关注的」列表例外，那是要挑的
@@ -228,9 +229,12 @@ async function fbFetchPosts(gen, offset) {
   q.set('id', fbArtist ? fbArtist.id : ''); q.set('service', 'fanbox'); q.set('o', offset);
   if (fbSite) q.set('site', fbSite);
   let d;
-  try { d = await api('/api/fanbox/posts?' + q); } catch (e) { return null; }
+  try { d = await api('/api/fanbox/posts?' + q); }
+  catch (e) { if (gen === fbGen && offset === 0 && e.message !== 'unauth') showLoadFailed($('fbPostPane')); return null; }
   if (gen !== fbGen) return null;
   if (d.error) {
+    // 首页出错整页换成提示；后续页出错就停在已加载的部分，不把网格冲掉
+    if (offset > 0) { if (fbPaging) fbPaging.hasMore = false; return []; }
     const pane = $('fbPostPane');
     pane.innerHTML = ''; pane.appendChild(el('div', 'empty', d.error));
     return null;
@@ -243,20 +247,21 @@ async function fbFetchPosts(gen, offset) {
   return d.posts || [];
 }
 
-// 下拉到底自动加载下一页（与 DLsite 社团作品网格同一交互）
+// 下拉到底自动加载下一页（与 DLsite 社团作品网格同一交互；翻页监听见 core.js 的 pagedObserver）
 function fbSetupPaging(gen, grid, box) {
-  if (!fbPaging || !fbPaging.hasMore) return;
+  const pg = fbPaging;
+  if (!pg || !pg.hasMore) return;
   const sentinel = el('div'); sentinel.style.height = '1px'; box.appendChild(sentinel);
-  fbPaging.io = new IntersectionObserver(async es => {
-    if (!es[0].isIntersecting || fbPaging.loading || !fbPaging.hasMore) return;
-    fbPaging.loading = true;
-    const more = await fbFetchPosts(gen, fbPaging.offset);
+  pg.io = pagedObserver(sentinel, async () => {
+    if (pg.loading || !pg.hasMore) return;
+    pg.loading = true;
+    const more = await fbFetchPosts(gen, pg.offset);
+    pg.loading = false;
     if (gen !== fbGen) return;
-    if (more && more.length) fbAppendPosts(grid, more);
-    fbPaging.loading = false;
-    if (!fbPaging.hasMore) { fbPaging.io.disconnect(); sentinel.remove(); }
-  }, { rootMargin: '0px' });
-  fbPaging.io.observe(sentinel);
+    if (!more) return false;   // 这页没取到：隔一会儿再试
+    if (more.length) fbAppendPosts(grid, more);
+    if (!pg.hasMore) sentinel.remove();
+  }, () => gen === fbGen && pg.hasMore);
 }
 
 function fbAppendPosts(grid, posts) {
@@ -274,6 +279,7 @@ function fbMakePostCard(p) {
   const busy = p.state === '下载中' || p.state === '已下载';
   const picked = fbSel.has(p.id);
   const c = el('div', 'card mk' + (done || busy || p.locked ? ' dim' : '') + (picked ? ' picked' : ''));
+  c.dataset.id = p.id;
 
   const cov = el('div', 'cover');
   if (p.cover) { const img = el('img'); img.loading = 'lazy'; img.src = fbImg(p.cover); cov.appendChild(img); }
@@ -292,7 +298,7 @@ function fbMakePostCard(p) {
     const st = el('button', null, done ? '已下载' : (busy ? p.state : '🔒 需赞助')); st.disabled = true;
     acts.appendChild(st);
   } else {
-    const selBtn = el('button', picked ? 'primary' : null, picked ? '已选' : '选择');
+    const selBtn = el('button', picked ? 'primary' : null, picked ? '已选' : '选择'); selBtn.dataset.role = 'pick';
     selBtn.onclick = (ev) => { ev.stopPropagation(); fbTogglePick(p.id, c, selBtn); };
     const dlBtn = el('button', 'primary', '下载');
     dlBtn.title = '只下载这一篇';
@@ -322,16 +328,15 @@ const fbPostSelectable = (p) => p.state !== '已品悦' && p.state !== '下载�
 function fbSelectAll(on) {
   fbSel = new Set();
   if (on) fbPosts.forEach(p => { if (fbPostSelectable(p)) fbSel.add(p.id); });
-  fbRedrawGrid();
+  // 就地改选中描边与卡内按钮文案，不整格重建（翻了几十页时重建会卡一下、封面也要重新解码）
+  const sel = new Set([...fbSel].map(String));   // data-id 是字符串
+  cardMap($('fbGrid')).forEach((c, id) => {
+    const on2 = sel.has(id);
+    c.classList.toggle('picked', on2);
+    const b = c.querySelector('[data-role=pick]');
+    if (b) { b.textContent = on2 ? '已选' : '选择'; b.classList.toggle('primary', on2); }
+  });
   fbUpdateSelInfo();
-}
-
-// 按当前 fbPosts / fbSel 重建卡片：卡内按钮文案与选中描边随之刷新
-function fbRedrawGrid() {
-  const grid = $('fbGrid');
-  if (!grid) return;
-  grid.innerHTML = '';
-  fbAppendPosts(grid, fbPosts);
 }
 
 function fbUpdateSelInfo() {
@@ -364,7 +369,7 @@ function fbBuildPages(imgs) {
   imgs.forEach((im, i) => {
     const cell = el('div', 'fbpage');
     const img = el('img');
-    img.alt = im.name || String(i + 1);
+    img.alt = im.name || String(i + 1); img.decoding = 'async';
     img.dataset.src = fbImg(im.thumb);
     // 未加载的格子要留一段高度：整列都塌成 0 高的话会一次性全落进视口，懒加载等于没做。
     // 图一到位就撤掉这段占位高度，按图片真实高度排版。
@@ -396,7 +401,8 @@ async function fbOpenPost(post) {
   q.set('id', fbArtist ? fbArtist.id : ''); q.set('post', post.id); q.set('service', 'fanbox');
   if (fbSite) q.set('site', fbSite);
   let d;
-  try { d = await api('/api/fanbox/post?' + q); } catch (e) { return; }
+  try { d = await api('/api/fanbox/post?' + q); }
+  catch (e) { if (gen === fbDetailGen && fbLevel === 'detail' && e.message !== 'unauth') showLoadFailed(box); return; }
   // 期间已返回列表或换了作家就丢弃本次结果
   if (gen !== fbDetailGen || fbLevel !== 'detail') return;
   box.innerHTML = '';
@@ -508,7 +514,8 @@ function fbDownloadOne(id, btn) {
 }
 
 // 选媒体库 → 入队 → 提示 → 就地把入队成功的作品转为「下载中」并取消其选中
-async function fbEnqueue(ids, btn) {
+function fbEnqueue(ids, btn) { return once('fbEnqueue', () => fbEnqueueNow(ids, btn)); }
+async function fbEnqueueNow(ids, btn) {
   if (!ids.length || !fbArtist || (btn && btn.disabled)) return;
   let lib = '', folder = '';
   const t = await api('/api/downtargets');
@@ -531,12 +538,15 @@ async function fbEnqueue(ids, btn) {
   if (btn) { btn.textContent = orig; btn.disabled = false; }
   if (!r.ok) { await uiAlert(r.error || '加入下载失败'); return; }
   await uiAlert(`已加入下载：${r.posts} 篇作品 / ${r.files} 个文件` + (r.skipped ? `，跳过 ${r.skipped} 篇` : ''));
+  // 只把入队的那几张卡换成「下载中」的样子，其余卡片不动
+  const cards = cardMap($('fbGrid'));
   ids.forEach(id => {
     const p = fbPosts.find(x => x.id === id);
     if (p) p.state = '下载中';
     fbSel.delete(id);
+    const c = cards.get(String(id));
+    if (c && p) c.replaceWith(fbMakePostCard(p));
   });
-  fbRedrawGrid();
   fbUpdateSelInfo();
 }
 
@@ -589,12 +599,18 @@ async function fbToggleWatch() {
     if (!target) return;
     lib = target.lib; folder = target.folder;
   }
-  // 现有作品下不下：默认只要新作品（取消 / Esc 即落到这一边）
-  const backfill = await uiConfirm(
-    `监控「${who}」。这位作家站上已有的作品要一并下载吗？\n\n` +
-    '「全部下载」＝把现有作品也加入下载队列（数量可能很多）\n' +
-    '「只要新作品」＝从现在起，只下载今后新发布的作品',
-    { title: '添加监控', okText: '全部下载', cancelText: '只要新作品' });
+  // 现有作品下不下：两张选项卡片（同 DLsite / Pixiv 监控）。以前用确认框，Esc / 点空白也会照样加上监控、
+  // Enter 落在「全部下载」上；现在 Esc / 点空白 = 取消整个操作，与桌面端一致
+  const how = await uiChoice({
+    title: '添加监控',
+    message: `监控「${who}」，发布新作品时自动下载。这位作家站上已有的作品要一并下载吗？`,
+    choices: [
+      { key: 'new', icon: '🆕', name: '只要新作品', sub: '从现在起，只下载今后新发布的作品' },
+      { key: 'all', icon: '🗂', name: '全部下载', sub: '把现有作品也加入下载队列（数量可能很多）' },
+    ],
+  });
+  if (!how) return;
+  const backfill = how === 'all';
 
   if (btn) { btn.disabled = true; btn.textContent = '添加中…'; }
   let r;

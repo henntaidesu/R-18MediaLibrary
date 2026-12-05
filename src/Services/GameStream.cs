@@ -41,18 +41,32 @@ public static class GameStream
 
     private static readonly object Sync = new();
     private static Session? _current;
+    private static string _currentOwner = "";
 
     /// <summary>
     /// 在调用线程上跑完一整路串流（握手已由 <see cref="WebServer"/> 完成）。
     /// <paramref name="exePath"/> 所在作品目录 <paramref name="workRoot"/> 下已有程序窗口时直接接管，否则先启动它。
     /// </summary>
-    public static void Run(NetworkStream stream, string exePath, string workRoot)
+    public static void Run(NetworkStream stream, string exePath, string workRoot, string owner)
     {
         var session = new Session(stream, exePath, workRoot);
         lock (Sync)
         {
+            // 同一时刻只有一路串流。同一个人（同一个登录会话）重开页面可以接管自己的；
+            // 别人正在串流时不许顶掉——以前任何人都能接管别人正在玩的画面和键鼠
+            if (_current != null && _currentOwner != owner)
+            {
+                try
+                {
+                    WebSocket.WriteFrame(stream, WebSocket.OpText, Encoding.UTF8.GetBytes(JsonSerializer.Serialize(
+                        new { t = "exit", text = "另一位用户正在使用远程串流，请等对方结束后再试" })));
+                }
+                catch (Exception) { }
+                return;
+            }
             _current?.Stop();
             _current = session;
+            _currentOwner = owner;
         }
         try
         {
@@ -418,8 +432,8 @@ public static class GameStream
                     var text = Str(r, "s");
                     if (text.Length is > 0 and <= 500)
                     {
-                        if (Native.GetForegroundWindow() != hwnd)
-                            Native.BringToFront(hwnd);
+                        if (!EnsureForeground(hwnd))
+                            break;   // 拉不回前台（被置顶窗口压着等）就丢掉，免得字打进别的窗口
                         foreach (var ch in text)
                             if (!char.IsControl(ch))
                                 Native.SendChar(ch);
@@ -438,8 +452,9 @@ public static class GameStream
                 Y = (int)(Math.Clamp(y, 0, 1) * Math.Max(0, rc.Bottom - 1)),
             };
             Native.ClientToScreen(hwnd, ref p);
-            if (action == "down")
-                Native.BringToFront(hwnd);   // 点下去之前窗口必须在最前，否则点到盖在上面的别的窗口
+            // 点下去之前窗口必须在最前，否则点到盖在上面的别的窗口；拉不回来就不点
+            if (action == "down" && !EnsureForeground(hwnd))
+                return;
             var (dx, dy) = Native.ToAbsolute(p.X, p.Y);
             uint flags = Native.MouseMove | Native.MouseAbsolute | Native.MouseVirtualDesk;
             if (action is "down" or "up")
@@ -463,13 +478,35 @@ public static class GameStream
                 return;   // 只放行白名单里的键（Win 键等会动到整台电脑的键不放）
             if (action == "down")
             {
-                if (Native.GetForegroundWindow() != hwnd)
-                    Native.BringToFront(hwnd);
+                // 系统级组合键不放：Ctrl+Esc（开始菜单）、Ctrl+Shift+Esc（任务管理器）、Alt+Tab / Alt+Esc（切窗口）、
+                // Alt+F4（关窗口，结束程序请用「结束程序」）——它们能让远端跳出游戏窗口去操作整台电脑
+                var ctrl = _heldKeys.Contains(VkControl);
+                var alt = _heldKeys.Contains(VkMenu);
+                if ((ctrl && key.Vk == VkEscape) || (alt && key.Vk is VkTab or VkEscape or VkF4))
+                    return;
+                if (!EnsureForeground(hwnd))
+                    return;
                 _heldKeys.Add(key.Vk);
             }
             else
                 _heldKeys.Remove(key.Vk);
             Native.SendKey(key.Vk, key.Extended, action != "down");
+        }
+
+        private const ushort VkControl = 0x11, VkMenu = 0x12, VkEscape = 0x1B, VkTab = 0x09, VkF4 = 0x73;
+
+        /// <summary>把程序窗口拉到最前并确认确实在最前；拉不回来（被置顶窗口压着等）返回 false，调用方丢掉这次输入。</summary>
+        private static bool EnsureForeground(IntPtr hwnd)
+        {
+            if (Native.GetForegroundWindow() != hwnd)
+                Native.BringToFront(hwnd);
+            var fg = Native.GetForegroundWindow();
+            if (fg == hwnd)
+                return true;
+            // 同一个程序弹出的对话框 / 子窗口（存档提示、设置窗口）在最前也算：输入本来就该给它
+            Native.GetWindowThreadProcessId(fg, out var fgPid);
+            Native.GetWindowThreadProcessId(hwnd, out var pid);
+            return fg != IntPtr.Zero && fgPid == pid;
         }
 
         /// <summary>连接断开时把还按着的键/鼠标键松开，否则本机会一直"按住"着方向键。</summary>
@@ -582,6 +619,9 @@ public static class GameStream
             s.Write(payload);
         }
 
+        /// <summary>一条消息（含拼接后的分片）最多多大：输入事件与整段文字都远小于此。</summary>
+        private const int MaxMessageBytes = 256 * 1024;
+
         /// <summary>读一条完整消息（拼接分片）。连接关闭返回 null。浏览器发来的帧一定带掩码。</summary>
         public static byte[]? ReadMessage(Stream s, out int opcode)
         {
@@ -609,10 +649,17 @@ public static class GameStream
                     len = 0;
                     for (var i = 0; i < 8; i++) len = (len << 8) | e[i];
                 }
-                if (len > 1 << 20)
-                    return null;   // 输入消息都很小，超大帧直接当异常断开
-                var mask = masked ? ReadExact(s, 4) : null;
-                if (masked && mask == null)
+                // 输入消息都很小，超大帧直接当异常断开。len < 0：64 位长度最高位为 1 时会溢出成负数，同样断开
+                if (len < 0 || len > MaxMessageBytes)
+                    return null;
+                // 浏览器发来的帧按 RFC 6455 必须带掩码，不带的不是浏览器（或是被篡改的），断开
+                if (!masked)
+                    return null;
+                var mask = ReadExact(s, 4);
+                if (mask == null)
+                    return null;
+                // 分片拼接也要封顶：否则不停发 fin=0 的分片能把内存撑爆
+                if (op < 8 && all.Length + len > MaxMessageBytes)
                     return null;
                 var data = ReadExact(s, (int)len);
                 if (data == null)

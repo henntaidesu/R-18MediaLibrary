@@ -1,8 +1,10 @@
 ﻿using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
@@ -161,6 +163,13 @@ public partial class MediaLibPage : UserControl
     private bool _treeThumbView = true;
     // 「作品详情」折叠块默认收起；记下被展开的是哪部作品，重新可见/切语言重建详情时保持展开
     private string? _detailOpenWork;
+    // 已画好的详情是哪部作品（ShowDetail 建完即记，ClearCards 清掉）：切回本页时同一作品只刷新状态、不重建
+    private string? _detailShownWork;
+    // 详情页代际：ShowDetail 的后台读盘回来时据此判断详情是否已重建 / 离开（ClearCards 递增）
+    private int _detailGen;
+    // 当前详情作品目录的枚举缓存（停留在同一作品期间，缩略图 / 文件列表切换、展开子文件夹、整页预览、
+    // 播放队列都复用同一份枚举；离开详情或换作品即丢）。媒体库在 HDD / 网络盘上，每次重新枚举都是实打实的寻道
+    private WorkFilesCache? _filesCache;
 
     // 整页预览状态
     private InlineMediaPlayer? _inlinePlayer;
@@ -192,6 +201,7 @@ public partial class MediaLibPage : UserControl
     public MediaLibPage(MediaLibRoot root)
     {
         InitializeComponent();
+        CardsScroll.ScrollChanged += CardsScroll_ScrollChanged;
         Grid.SetRow(AudioBar, 2);
         RootGrid.Children.Add(AudioBar);
         _root = root;
@@ -252,7 +262,36 @@ public partial class MediaLibPage : UserControl
             AppConfig.Reload();
             _cfgVersionSeen = AppConfig.Version;
         }
+        // 停在详情页、还是同一部作品时只刷新已读/收藏：整页重建会重新枚举作品目录、重解缩略图、
+        // 滚动位置也回到顶——仅仅切了一下导航，代价不该这么大（HDD 上的作品尤其明显）
+        if (_level == "detail" && _currentWork != null && _detailShownWork == _currentWork && RefreshDetailStates())
+            return;
+        // 卡片层级：重建会把 ItemsSource 置空再绑（ShowCardList），虚拟化面板的滚动偏移随之归零——
+        // 只是切了一下导航，回来却跳回列表顶部。记下重建前的偏移，同一层级重建完后复原（同 RestoreWorksScroll）
+        var levelBefore = _level;
+        var offset = _level != "detail" && CardList.Visibility == Visibility.Visible
+            ? CardListScrollViewer()?.VerticalOffset ?? 0
+            : 0;
         Refresh();
+        if (offset > 0 && _level == levelBefore && CardList.Visibility == Visibility.Visible)
+            Dispatcher.BeginInvoke(() => CardListScrollViewer()?.ScrollToVerticalOffset(offset),
+                DispatcherPriority.Loaded);
+    }
+
+    /// <summary>
+    /// 只把详情页的已读/收藏按钮同步成库里的最新值（别处可能改过）。
+    /// 作品记录已不在（被删除）时返回 false，由调用方走完整刷新。
+    /// </summary>
+    private bool RefreshDetailStates()
+    {
+        var rows = Db.Select("SELECT \"read_flag\", \"favorite\" FROM \"works\" WHERE \"work_id\" = @w",
+            ("@w", _currentWork));
+        if (rows is not { Count: > 0 })
+            return false;
+        _currentRead = rows[0][0] as string == "1";
+        _currentFav = rows[0][1] as string == "1";
+        UpdateReadFavButtons();
+        return true;
     }
 
     // ---------- 导航 ----------
@@ -387,23 +426,28 @@ public partial class MediaLibPage : UserControl
             LibToggleButton.Content = _level == "makers" ? "▦ " + I18n.Tr("显示作品") : "🏢 " + I18n.Tr("显示社团");
     }
 
-    private void OpenFolderButton_Click(object sender, RoutedEventArgs e)
+    private async void OpenFolderButton_Click(object sender, RoutedEventArgs e)
     {
-        if (_currentWorkFolder != null && Directory.Exists(_currentWorkFolder))
-            Process.Start(new ProcessStartInfo("explorer.exe", $"\"{_currentWorkFolder}\""));
+        // 存在性判断放后台：网络盘闲置断连后首次访问可能卡上好几秒，不能卡在 UI 线程
+        var folder = _currentWorkFolder;
+        if (folder != null && await Task.Run(() => Directory.Exists(folder)))
+            Process.Start(new ProcessStartInfo("explorer.exe", $"\"{folder}\""));
     }
 
-    private void MoveLibButton_Click(object sender, RoutedEventArgs e)
+    private async void MoveLibButton_Click(object sender, RoutedEventArgs e)
     {
         // 把当前作品移动到另一个媒体库：移动文件夹 + 改库 + 同步元数据
         var workId = _currentWork;
         if (workId == null)
             return;
-        if (_currentWorkFolder == null || !Directory.Exists(_currentWorkFolder))
+        var folder = _currentWorkFolder;
+        if (folder == null || !await Task.Run(() => Directory.Exists(folder)))
         {
             InAppDialog.Warn(this, I18n.Tr("作品文件夹不存在，无法移动"), I18n.Tr("移动媒体库"));
             return;
         }
+        if (_currentWork != workId || _level != "detail")
+            return;   // 判断期间已离开详情
         var currentLib = Db.Scalar(
             "SELECT \"library\" FROM \"works\" WHERE \"work_id\" = @w", ("@w", workId)) as string;
 
@@ -453,7 +497,7 @@ public partial class MediaLibPage : UserControl
                 I18n.Format(
                     I18n.Tr("确定删除《{name}》吗？\n作品文件夹内的全部文件与数据库记录都会被删除，且无法恢复。"),
                     ("name", name)),
-                I18n.Tr("删除作品")))
+                I18n.Tr("删除作品"), danger: true))
             return;
         AudioBar.Stop();   // 正在播放本作品的音频会占着文件句柄，删之前先松手
         DeleteWorkButton.IsEnabled = false;
@@ -483,7 +527,7 @@ public partial class MediaLibPage : UserControl
 
     /// <summary>
     /// 下载管理「跳转作品」：直接打开该作品详情（对齐 Web gotoWork），返回即回到本页根视图。
-    /// 调用方先切导航到本页；随之而来的 IsVisibleChanged → Refresh 会按 detail 层级原样重建。
+    /// 调用方先切导航到本页；本方法自己调 ShowDetail（切回本页的 IsVisibleChanged 遇到同一作品只刷新状态、不重建）。
     /// </summary>
     public void OpenWork(string workId)
     {
@@ -565,6 +609,16 @@ public partial class MediaLibPage : UserControl
         _currentWorkFolder = null;
         _currentWorkName = null;
         ClosePreview();
+        StopThumbLoading();   // 离开详情（或重建详情）：缩略图墙的解码队列作废
+        // 任何导航都让在途的作用域搜索作废：否则搜索框清空 / 换了层级之后，
+        // 慢一步回来的旧搜索结果会把刚画好的分组视图整个盖掉
+        _scopedSearchGen++;
+        _detailShownWork = null;
+        _detailGen++;   // 在途的详情读盘结果作废
+        // 离开详情（返回时 _currentWork 先被置空）才丢枚举缓存；同一作品重建详情（切语言 / 刷新）继续复用，
+        // 换了作品或文件夹由 FilesCacheFor 按键判出来
+        if (_level != "detail" || _currentWork == null)
+            _filesCache = null;
     }
 
     /// <summary>
@@ -1310,6 +1364,7 @@ public partial class MediaLibPage : UserControl
             return;
         }
         _searchMode = false;
+        _scopedSearchGen++;   // 走回非搜索分支：在途的作用域搜索作废，别让它回来后盖掉这里的视图
         // 其余层级（作品卡 / 标签 / 形式）：在全量卡片项上按关键字过滤（内存过滤），由虚拟化列表按需渲染
         var key = keyword.ToLowerInvariant();
         _shownCards = key.Length == 0
@@ -1594,6 +1649,7 @@ public partial class MediaLibPage : UserControl
         _level = "detail";
         BackButton.Visibility = Visibility.Visible;
         ClearCards();
+        _detailShownWork = workId;
         ShowContentHost();   // 详情用 ContentHost 承载，隐藏卡片列表
         CountLabel.Text = "";
         // 详情页不显示搜索框，操作条紧跟返回键（Web .detail-mode）
@@ -1609,33 +1665,20 @@ public partial class MediaLibPage : UserControl
             : isEhentai ? EhentaiService.GidOf(workId)
             : isPixiv ? PixivService.IllustIdOf(workId)
             : workId;
-        var linkUrl = isFanbox
-            ? $"https://{AppConfig.PawchiveHost}/{PawchiveApi.FanboxService}/user/" +
-              $"{r[16] as string ?? ""}/post/{FanboxService.PostIdOf(workId)}"   // r[16]=maker_id=作家号
-            : isEhentai
-            // 画廊地址要 gid + token，token 入队时存在 works.eh_token 里（r[18]）
-            ? EhentaiApi.GalleryUrl(long.TryParse(EhentaiService.GidOf(workId), out var gid) ? gid : 0,
-                r[18] as string ?? "")
-            : isPixiv
-            ? PixivApi.ArtworkUrl(PixivService.IllustIdOf(workId))
-            : isFantia
-            ? FantiaApi.PostPageUrl(FanboxService.PostIdOf(workId))
-            : $"https://www.dlsite.com/maniax/work/=/product_id/{workId}.html";
+        // r[16] = maker_id（fanbox 作家号），r[18] = eh_token（画廊地址要 gid + token）
+        var linkUrl = MediaLibraryService.WorkPageUrl(workId, r[16] as string, r[18] as string);
         var rjLink = new Hyperlink(new Run(linkText))
         {
             Foreground = (Brush)FindResource("AccentLightBrush"),
             TextDecorations = null,
         };
-        rjLink.Click += (_, _) => Process.Start(new ProcessStartInfo(linkUrl) { UseShellExecute = true });
+        rjLink.Click += (_, _) => { if (linkUrl.Length > 0) Process.Start(new ProcessStartInfo(linkUrl) { UseShellExecute = true }); };
         var rjBlock = new TextBlock { TextWrapping = TextWrapping.Wrap };
         rjBlock.Inlines.Add(rjLink);
-        if (workFolder != null && Directory.Exists(workFolder))
-        {
-            _currentWorkFolder = workFolder;
-            OpenFolderButton.Visibility = Visibility.Visible;
-            MoveLibButton.Visibility = Visibility.Visible;
-        }
-        // 删除作品：文件夹不在了也要能删（清理孤儿记录），故不放进上面的文件夹分支
+        // 作品文件夹在不在要打盘才知道（HDD 唤醒 / 网络盘重连可能要好几秒），放到下面的后台检查里；
+        // 「打开文件夹」「移动媒体库」与「作品文件」小节等检查完再显示
+        var gen = _detailGen;
+        // 删除作品：文件夹不在了也要能删（清理孤儿记录），故不放进文件夹分支
         DeleteWorkButton.Visibility = Visibility.Visible;
         // 已读 / 收藏 切换按钮
         _currentRead = r[14] as string == "1";
@@ -1661,12 +1704,13 @@ public partial class MediaLibPage : UserControl
         });
 
         // 「▸ 作品详情」折叠块（对齐 Web .dfold）：封面/字段/正文都收在里面，默认收起；
-        // 没有作品文件可看时详情就是全部内容，直接展开
-        var hasFiles = _currentWorkFolder != null;
+        // 没有作品文件可看时详情就是全部内容，直接展开。文件夹在不在要等后台检查，
+        // 先按「记录里有文件夹路径 = 有文件」画，查下来不在再展开
+        var likelyFiles = !string.IsNullOrEmpty(workFolder);
         var foldBody = new StackPanel
         {
             Margin = new Thickness(0, 8, 0, 0),
-            Visibility = !hasFiles || _detailOpenWork == workId ? Visibility.Visible : Visibility.Collapsed,
+            Visibility = !likelyFiles || _detailOpenWork == workId ? Visibility.Visible : Visibility.Collapsed,
         };
         var foldArrow = new TextBlock
         {
@@ -1706,13 +1750,6 @@ public partial class MediaLibPage : UserControl
 
         // fanbox / E-Hentai 作品的图片就摊在作品目录里（没有 DLsite 那套 DataSource 子目录与正文占位图）
         var isFlat = MediaLibraryService.IsFlatImageWork(workId);
-        var folder = workFolder ?? "";
-        if (!isFlat)
-        {
-            folder = workFolder != null ? Path.Combine(workFolder, DlsitePage.DataSourceDir) : "";
-            if (!Directory.Exists(folder))
-                folder = Path.Combine(DlsitePage.ImagesDir, workId);
-        }
 
         // 字段网格（带可点击链接）：右侧详情先建好，正文/轮播图随后台读盘完成再补
         var infoPanel = BuildDetailFields(workId, r, rjBlock);
@@ -1729,23 +1766,49 @@ public partial class MediaLibPage : UserControl
         // 作品文件（原「查看作品」页）接在详情卡下方，对齐 Web renderDetail → drawFiles
         var page = new StackPanel();
         page.Children.Add(root);
-        if (hasFiles)
-        {
-            var files = new StackPanel { Margin = new Thickness(0, 14, 0, 0) };
-            page.Children.Add(files);
-            BuildDetailFiles(files, workId, _currentWorkFolder!);
-        }
         ContentHost.Content = page;
         CardsScroll.ScrollToVerticalOffset(0);
 
-        // 正文文本与轮播图列表在后台线程读盘/解析。
+        // 第一步（后台）：作品文件夹在不在、正文/轮播图资源目录落在哪（DataSource 或回退 images/<作品号>）
+        var (hasFolder, folder) = await Task.Run(() =>
+        {
+            var exists = workFolder != null && Directory.Exists(workFolder);
+            var assets = workFolder ?? "";
+            if (!isFlat)
+            {
+                assets = workFolder != null ? Path.Combine(workFolder, DlsitePage.DataSourceDir) : "";
+                if (!Directory.Exists(assets))
+                    assets = Path.Combine(DlsitePage.ImagesDir, workId);
+            }
+            return (exists, assets);
+        });
+        if (gen != _detailGen || _currentWork != workId || _level != "detail")
+            return;   // 检查期间已导航离开 / 详情已重建，丢弃结果
+        if (hasFolder)
+        {
+            _currentWorkFolder = workFolder;
+            OpenFolderButton.Visibility = Visibility.Visible;
+            MoveLibButton.Visibility = Visibility.Visible;
+            // 作品文件（原「查看作品」页）接在详情卡下方，对齐 Web renderDetail → drawFiles
+            var files = new StackPanel { Margin = new Thickness(0, 14, 0, 0) };
+            page.Children.Add(files);
+            BuildDetailFiles(files, workId, workFolder!);
+        }
+        else if (foldBody.Visibility != Visibility.Visible)
+        {
+            // 记录里有路径但文件夹已不在：没有作品文件可看，详情就是全部内容，展开
+            foldBody.Visibility = Visibility.Visible;
+            foldArrow.Text = "▾";
+        }
+
+        // 第二步：正文文本与轮播图列表在后台线程读盘/解析。
         // fanbox 投稿 / E-Hentai 画廊的目录里是整篇的图（动辄上百张），进详情只挂封面一张、不翻目录，
-        // 要看图走「查看作品」（对齐 Web：/api/detail 对这两种来源不返回轮播图列表）
+        // 要看图走下方「作品文件」（对齐 Web：/api/detail 对这两种来源不返回轮播图列表）
         var coverPath = r[17] as string ?? "";
         var detail = await Task.Run(() => isFlat
             ? new DetailContent([], File.Exists(coverPath) ? [coverPath] : [])
             : LoadDetailContent(folder));
-        if (_currentWork != workId || _level != "detail")
+        if (gen != _detailGen || _currentWork != workId || _level != "detail")
             return;   // 加载期间已导航离开，丢弃结果
 
         if (detail.SliderPaths.Count > 0)
@@ -2031,18 +2094,22 @@ public partial class MediaLibPage : UserControl
     {
         // 枚举期间已离开详情 / 换了作品 / 又切了视图：丢弃结果
         bool Stale() => _level != "detail" || _currentWork != workId || _treeThumbView != thumbView;
+        StopThumbLoading();   // 切视图 / 重建：旧墙的解码队列作废
+        // 同一作品停留期间复用枚举结果：缩略图 ⇄ 文件列表来回切不再重新翻目录
+        var cache = FilesCacheFor(workId, folder);
         if (thumbView)
         {
             // 递归收集图片（可能上千文件）放后台线程，避免枚举时冻结 UI
-            var images = await Task.Run(() => CollectThumbImages(folder));
+            var images = cache.Images ?? await Task.Run(() => CollectThumbImages(cache, folder));
             if (Stale())
                 return;
+            cache.Images ??= images;
             host.Content = BuildThumbWrap(images);
         }
         else
         {
             // 仅根层级在后台枚举；子文件夹在首次展开时才按需枚举（懒展开），不一次性递归建满整棵树
-            var level = await Task.Run(() => ListLevel(folder, isRoot: true));
+            var level = await Task.Run(() => ListLevel(cache, folder, isRoot: true));
             if (Stale())
                 return;
             var list = new StackPanel { Margin = new Thickness(0, 0, 0, 12) };
@@ -2059,35 +2126,93 @@ public partial class MediaLibPage : UserControl
     }
 
     // 缩略图墙对齐 Web 的 .fgrid：列宽下限 150、单行最多 10 列、gap 10、缩略图 1:1，
-    // 文件名行 ThumbNameH 固定高（Web .fname 单行省略号）。解码宽仍取 2 倍档位，避免随列宽散开。
+    // 文件名行 ThumbNameH 固定高（Web .fname 单行省略号）。解码宽按格子像素宽取档（ThumbDecodeTiers），封顶这一档。
     private const double ThumbNameH = 31;   // Web .fname：padding 6 ×2 + 12.5px 字一行
     private const int ThumbDecodeWidth = 320;
 
-    /// <summary>后台线程：递归收集作品内所有图片（排除 DataSource）并排序（可能上千文件）。</summary>
-    private static List<string> CollectThumbImages(string folder)
+    /// <summary>
+    /// 后台线程：递归收集作品内所有图片并排序（可能上千文件）。手动逐层递归（经枚举缓存）而不是 AllDirectories：
+    /// 根目录的 DataSource（封面/描述图等元数据资源）整个不进去，联接点 / 符号链接目录也不进（指回上级会无限递归）。
+    /// </summary>
+    private static List<string> CollectThumbImages(WorkFilesCache cache, string folder)
     {
         List<string> images = [];
-        try
+        var pending = new Stack<(string Dir, bool IsRoot)>();
+        pending.Push((folder, true));
+        while (pending.Count > 0)
         {
-            foreach (var f in Directory.EnumerateFiles(folder, "*", SearchOption.AllDirectories))
-            {
-                // 排除根目录下的 DataSource（封面/描述图等元数据资源）
-                var rel = Path.GetRelativePath(folder, f);
-                if (rel.StartsWith(DlsitePage.DataSourceDir + Path.DirectorySeparatorChar,
-                        StringComparison.OrdinalIgnoreCase))
-                    continue;
+            var (dir, isRoot) = pending.Pop();
+            var entries = cache.Get(dir);
+            foreach (var (f, _) in entries.Files)
                 if (DlsitePage.ImageExts.Contains(Path.GetExtension(f).ToLowerInvariant()))
                     images.Add(f);
-            }
-        }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
-        {
+            foreach (var sub in entries.SubDirs)
+                if (!(isRoot && IsDataSourceDir(sub)))
+                    pending.Push((sub, false));
         }
         images.Sort((a, b) => string.Compare(a, b, StringComparison.OrdinalIgnoreCase));
         return images;
     }
 
-    /// <summary>缩略图视图：把后台收集到的图片平铺成缩略图网格（缩略图本身再后台解码），单击整页预览。</summary>
+    private static bool IsDataSourceDir(string dir) =>
+        string.Equals(Path.GetFileName(dir), DlsitePage.DataSourceDir, StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>一个目录的单层内容：子目录与文件（含大小），已排除联接点 / 符号链接，已按名称排序。</summary>
+    private sealed record DirEntries(List<string> SubDirs, List<(string Path, long Size)> Files);
+
+    /// <summary>
+    /// 一部作品目录的枚举缓存（键 = 作品号|文件夹）。目录内容按需枚举、每个目录只枚举一次；
+    /// 线程安全（后台线程填、UI 线程读）。换作品 / 离开详情时整个丢掉，不做失效判断。
+    /// </summary>
+    private sealed class WorkFilesCache(string key)
+    {
+        public readonly string Key = key;
+        private readonly ConcurrentDictionary<string, DirEntries> _dirs = new(StringComparer.OrdinalIgnoreCase);
+        /// <summary>CollectThumbImages 的结果（作品内全部图片，已排序）；未收集过为 null。只在 UI 线程读写。</summary>
+        public List<string>? Images;
+
+        public bool TryGet(string dir, out DirEntries entries) => _dirs.TryGetValue(dir, out entries!);
+
+        /// <summary>取（或枚举）一个目录的单层内容。枚举失败返回空且不缓存，下次再试（网络盘可能只是一时断开）。</summary>
+        public DirEntries Get(string dir)
+        {
+            if (_dirs.TryGetValue(dir, out var hit))
+                return hit;
+            var subDirs = new List<string>();
+            var files = new List<(string Path, long Size)>();
+            try
+            {
+                // 一次枚举拿齐属性与大小（FindNextFile 本来就带回来），不再逐个 FileInfo / GetAttributes 打盘
+                foreach (var info in new DirectoryInfo(dir).EnumerateFileSystemInfos())
+                {
+                    if ((info.Attributes & FileAttributes.ReparsePoint) != 0)
+                        continue;   // 联接点 / 符号链接不进（同 Web 端文件树的规则）
+                    if (info is DirectoryInfo)
+                        subDirs.Add(info.FullName);
+                    else if (info is FileInfo fi)
+                        files.Add((fi.FullName, fi.Length));
+                }
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            {
+                return new DirEntries([], []);
+            }
+            subDirs.Sort((a, b) => StringComparer.OrdinalIgnoreCase.Compare(Path.GetFileName(a), Path.GetFileName(b)));
+            files.Sort((a, b) => StringComparer.OrdinalIgnoreCase.Compare(Path.GetFileName(a.Path), Path.GetFileName(b.Path)));
+            return _dirs.GetOrAdd(dir, new DirEntries(subDirs, files));
+        }
+    }
+
+    /// <summary>取当前作品目录的枚举缓存；作品或文件夹变了就换一份新的。</summary>
+    private WorkFilesCache FilesCacheFor(string workId, string folder)
+    {
+        var key = workId + "|" + folder;
+        if (_filesCache?.Key != key)
+            _filesCache = new WorkFilesCache(key);
+        return _filesCache;
+    }
+
+    /// <summary>缩略图视图：把后台收集到的图片平铺成缩略图网格（缩略图本身按可见性后台解码），单击整页预览。</summary>
     private FrameworkElement BuildThumbWrap(List<string> images)
     {
         if (images.Count == 0)
@@ -2107,42 +2232,132 @@ public partial class MediaLibPage : UserControl
             ItemAspect = 1,              // 缩略图正方形（Web .fthumb { aspect-ratio: 1 / 1 }）
             ExtraHeight = ThumbNameH,    // 再加文件名行
         };
-        var thumbs = new List<(Border Thumb, string Path)>(images.Count);
+        var loader = new ThumbLoader(wrap);
         foreach (var path in images)
-            wrap.Children.Add(MakeThumbTile(path, thumbs));
-        LoadThumbsInOrderAsync(wrap, thumbs);
+            wrap.Children.Add(MakeThumbTile(path, loader.Pending));
+        StopThumbLoading();
+        _thumbLoader = loader;
+        // 墙是建好后才挂进 ContentControl 的，要等它 Loaded（已排过版、各格有了位置）再按可见性排队；
+        // 早于布局去算，所有格子的位置都是 0，会被当成"都在视口里"整墙一起解
+        wrap.Loaded += (_, _) =>
+            Dispatcher.BeginInvoke(new Action(QueueVisibleThumbs), DispatcherPriority.Loaded);
         return wrap;
     }
 
-    /// <summary>
-    /// 缩略图按文件顺序逐张解码（对齐 Web viewer.js 的 thumbQueue）：整墙同时开解，谁先完成谁先出现，
-    /// 画面东一张西一张；媒体库又多在 HDD 上，并发读只会多添寻道。缩略图墙被换掉（离开视觉树）即停。
-    /// </summary>
-    private static async void LoadThumbsInOrderAsync(FrameworkElement wrap, List<(Border Thumb, string Path)> thumbs)
+    // ---------- 缩略图墙的懒加载 ----------
+    //
+    // 一部作品动辄上千张图，原先进详情就从头到尾逐张解码：没人看的几百张也要从 HDD 读一遍，
+    // 首屏之外全是白耗的 IO 和内存。现在只解视口上下一段范围内的（等价 Web 的 IntersectionObserver），
+    // 做法同 FanboxSearchView 的页尾图流：CardsScroll.ScrollChanged + TransformToAncestor 算可见性，
+    // 排进串行队列按文件顺序逐张解（HDD 上并发读只会多添寻道）。离开详情 / 换视图即作废整个加载器。
+
+    /// <summary>一面缩略图墙的加载状态。按墙各持一份，旧墙的泵在作废后自己退出，不会与新墙抢队列。</summary>
+    private sealed class ThumbLoader(FrameworkElement wall)
     {
-        // 墙是建好后才挂进 ContentControl 的，而 ContentControl 的内容要到布局（Measure）时才进视觉树。
-        // 只让出一轮（Task.Yield）不够：续体按 Normal 优先级跑、早于布局，此时 FromVisual 仍为 null，
-        // 循环一上来就退出、整墙一张图都不画。故等它真正 Loaded 再开始。
-        if (!wrap.IsLoaded)
+        public readonly FrameworkElement Wall = wall;
+        public readonly List<(Border Thumb, string Path)> Pending = [];   // 还没排队的格子，按文件顺序（即自上而下）
+        public readonly Queue<(Border Thumb, string Path)> Queue = new();
+        public readonly CancellationTokenSource Cts = new();
+        public bool Pumping;
+    }
+
+    private ThumbLoader? _thumbLoader;
+
+    /// <summary>视口上下各多看这么远（像素）就开始解，滚动时图已就位（Web rootMargin 600px）。</summary>
+    private const double ThumbLookahead = 600;
+
+    /// <summary>缩略图解码宽的档位：按格子实际像素宽向上取档，固定档位免得 ThumbnailCache 的键随列宽散开。</summary>
+    private static readonly int[] ThumbDecodeTiers = [160, 240, ThumbDecodeWidth];
+
+    /// <summary>作废当前缩略图墙的加载（离开详情、换作品、切文件列表视图时）。</summary>
+    private void StopThumbLoading()
+    {
+        var loader = _thumbLoader;
+        _thumbLoader = null;
+        if (loader == null)
+            return;
+        loader.Cts.Cancel();
+        loader.Queue.Clear();
+        loader.Pending.Clear();
+    }
+
+    private void CardsScroll_ScrollChanged(object sender, ScrollChangedEventArgs e)
+    {
+        // 滚动、视口变化、内容撑高（折叠块展开 / 正文图到位）都会触发
+        if (_thumbLoader != null)
+            QueueVisibleThumbs();
+    }
+
+    /// <summary>把视口附近、还没排队的缩略图排进串行队列。</summary>
+    private void QueueVisibleThumbs()
+    {
+        var loader = _thumbLoader;
+        if (loader == null || loader.Cts.IsCancellationRequested || _level != "detail" || loader.Pending.Count == 0)
+            return;
+        if (PresentationSource.FromVisual(loader.Wall) == null)
+            return;
+        var viewport = CardsScroll.ViewportHeight;
+        if (viewport <= 0)
+            return;
+        var added = false;
+        for (var i = 0; i < loader.Pending.Count;)
         {
-            var loaded = new TaskCompletionSource();
-            void OnLoaded(object? s, RoutedEventArgs e)
+            var (thumb, _) = loader.Pending[i];
+            if (thumb.ActualWidth <= 0)
             {
-                wrap.Loaded -= OnLoaded;
-                loaded.TrySetResult();
+                i++;   // 还没排版，等下一次布局/滚动
+                continue;
             }
-            wrap.Loaded += OnLoaded;
-            await loaded.Task;
+            double y;
+            try
+            {
+                y = thumb.TransformToAncestor(CardsScroll).Transform(default).Y;
+            }
+            catch (InvalidOperationException)
+            {
+                i++;
+                continue;
+            }
+            if (y > viewport + ThumbLookahead)
+                break;   // 格子按文件顺序自上而下排，后面的只会更靠下
+            if (y + thumb.ActualHeight < -ThumbLookahead)
+            {
+                i++;     // 已滚过去的留着，往回滚时再解
+                continue;
+            }
+            loader.Queue.Enqueue(loader.Pending[i]);
+            loader.Pending.RemoveAt(i);
+            added = true;
         }
-        foreach (var (thumb, path) in thumbs)
+        if (added && !loader.Pumping)
+            PumpThumbsAsync(loader);
+    }
+
+    /// <summary>串行解码队列里的缩略图；加载器作废（离开详情等）即停。</summary>
+    private async void PumpThumbsAsync(ThumbLoader loader)
+    {
+        loader.Pumping = true;
+        try
         {
-            if (PresentationSource.FromVisual(wrap) == null)
-                return;
-            var bmp = await ThumbnailCache.LoadAsync(path, ThumbDecodeWidth);
-            if (bmp == null) continue;
-            var brush = new ImageBrush(bmp) { Stretch = Stretch.UniformToFill };
-            brush.Freeze();
-            thumb.Background = brush;
+            var dpi = VisualTreeHelper.GetDpi(loader.Wall).DpiScaleX;
+            while (loader.Queue.Count > 0 && !loader.Cts.IsCancellationRequested)
+            {
+                var (thumb, path) = loader.Queue.Dequeue();
+                var want = (int)Math.Ceiling(thumb.ActualWidth * dpi);
+                var width = ThumbDecodeTiers.FirstOrDefault(t => t >= want, ThumbDecodeWidth);
+                var bmp = await ThumbnailCache.LoadAsync(path, width);
+                if (loader.Cts.IsCancellationRequested)
+                    return;
+                if (bmp == null)
+                    continue;
+                var brush = new ImageBrush(bmp) { Stretch = Stretch.UniformToFill };
+                brush.Freeze();
+                thumb.Background = brush;
+            }
+        }
+        finally
+        {
+            loader.Pumping = false;
         }
     }
 
@@ -2168,7 +2383,7 @@ public partial class MediaLibPage : UserControl
             CornerRadius = new CornerRadius(9, 9, 0, 0),
             Tag = path,
         };
-        thumbs.Add((thumb, path));   // 由 LoadThumbsInOrderAsync 按顺序后台解码
+        thumbs.Add((thumb, path));   // 由 QueueVisibleThumbs 按可见性排队、PumpThumbsAsync 后台解码
         panel.Children.Add(thumb);
         var name = new TextBlock
         {
@@ -2188,42 +2403,22 @@ public partial class MediaLibPage : UserControl
     /// <summary>单层文件树内容：子文件夹（含其项数）与文件（含大小），均已排序、已过滤根目录 DataSource。</summary>
     private sealed record TreeLevel(List<(string Dir, int Count)> Dirs, List<(string Path, long Size)> Files);
 
-    /// <summary>后台线程：枚举 dir 的单层内容，并顺带 stat 子文件夹项数/文件大小（避免建行时在 UI 线程逐个打盘）。</summary>
-    private static TreeLevel ListLevel(string dir, bool isRoot)
+    /// <summary>
+    /// 后台线程：取 dir 的单层内容（经枚举缓存，文件大小随枚举带回）。子文件夹的项数要枚举一次该子文件夹，
+    /// 结果同样进缓存——之后展开它就不必再翻一遍（对齐 Web：项数 = 子节点数，同样不含联接点）。
+    /// </summary>
+    private static TreeLevel ListLevel(WorkFilesCache cache, string dir, bool isRoot)
     {
-        string[] subDirs = [], files = [];
-        try
-        {
-            subDirs = Directory.GetDirectories(dir);
-            files = Directory.GetFiles(dir);
-        }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
-        {
-            return new TreeLevel([], []);
-        }
-        var dirs = subDirs
-            .Where(d => !(isRoot && string.Equals(Path.GetFileName(d), DlsitePage.DataSourceDir,
-                StringComparison.OrdinalIgnoreCase)))
-            .OrderBy(Path.GetFileName, StringComparer.OrdinalIgnoreCase)
+        var entries = cache.Get(dir);
+        var dirs = entries.SubDirs
+            .Where(d => !(isRoot && IsDataSourceDir(d)))
             .Select(d =>
             {
-                var count = 0;
-                try { count = Directory.GetFileSystemEntries(d).Length; }
-                catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
-                return (d, count);
+                var sub = cache.Get(d);
+                return (d, sub.SubDirs.Count + sub.Files.Count);
             })
             .ToList();
-        var fileList = files
-            .OrderBy(Path.GetFileName, StringComparer.OrdinalIgnoreCase)
-            .Select(f =>
-            {
-                long size = 0;
-                try { size = new FileInfo(f).Length; }
-                catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
-                return (f, size);
-            })
-            .ToList();
-        return new TreeLevel(dirs, fileList);
+        return new TreeLevel(dirs, entries.Files);
     }
 
     /// <summary>把一层内容填入面板：子文件夹（默认折叠、懒展开）在前，文件在后。</summary>
@@ -2289,12 +2484,14 @@ public partial class MediaLibPage : UserControl
         row.Child = grid;
 
         var built = false;   // 子级是否已枚举填充（懒展开：首次展开时才后台枚举）
+        // 建行时的那份枚举缓存（行属于当前详情；换作品后旧行连同旧缓存一起被丢掉）
+        var cache = _filesCache ?? new WorkFilesCache(dir);
         row.MouseLeftButtonUp += async (_, _) =>
         {
             if (!built)
             {
                 built = true;
-                var level = await Task.Run(() => ListLevel(dir, isRoot: false));
+                var level = await Task.Run(() => ListLevel(cache, dir, isRoot: false));
                 BuildLevelInto(children, level, depth + 1);
             }
             var show = children.Visibility != Visibility.Visible;
@@ -2377,7 +2574,7 @@ public partial class MediaLibPage : UserControl
     }
 
     /// <summary>点击音频：把同文件夹内的所有音频按名称排序组成播放队列，从点击的这首开始播放。</summary>
-    private void PlayAudioFromTree(string path)
+    private async void PlayAudioFromTree(string path)
     {
         List<(string Path, string Title)> queue = [];
         var index = 0;
@@ -2386,7 +2583,12 @@ public partial class MediaLibPage : UserControl
         {
             try
             {
-                var files = Directory.GetFiles(dir)
+                // 文件列表就是从枚举缓存画出来的，同目录内容通常已在缓存里；不在再到后台枚举（不在 UI 线程打盘）
+                var cache = _filesCache;
+                var names = cache != null && cache.TryGet(dir, out var entries)
+                    ? entries.Files.Select(f => f.Path).ToList()
+                    : await Task.Run(() => Directory.GetFiles(dir).ToList());
+                var files = names
                     .Where(f => AudioExts.Contains(Path.GetExtension(f).ToLowerInvariant()))
                     .OrderBy(Path.GetFileName, StringComparer.OrdinalIgnoreCase)
                     .ToList();
@@ -2453,27 +2655,23 @@ public partial class MediaLibPage : UserControl
         }
         // 先显示整页遮罩，使随后挂入的视频播放器在“已加载且可见”的状态下开始播放（否则画面黑屏）
         PreviewOverlay.Visibility = Visibility.Visible;
+        var gen = ++_previewGen;
+        var dir = Path.GetDirectoryName(path)!;
         if (DlsitePage.ImageExts.Contains(ext))
         {
             _previewVideoMode = false;
             _previewVideos = [];
-            var dir = Path.GetDirectoryName(path)!;
-            try
-            {
-                _previewImages = Directory.GetFiles(dir)
-                    .Where(f => DlsitePage.ImageExts.Contains(Path.GetExtension(f).ToLowerInvariant()))
-                    .OrderBy(f => f, StringComparer.OrdinalIgnoreCase)
-                    .ToList();
-            }
-            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
-            {
-                _previewImages = [path];
-            }
+            // 同文件夹图片组成翻页列表：缩略图墙收集过的图片里就有，直接筛同目录的；
+            // 没有（从文件列表点进来、缩略图还没收集）就先只显示这一张，同目录列表到后台枚举完再补上
+            var known = SiblingsFromCache(path, dir, DlsitePage.ImageExts);
+            _previewImages = known ?? [path];
             _previewIndex = Math.Max(0, _previewImages.IndexOf(path));
             PreviewPrevButton.Content = "‹ " + I18n.Tr("上一张");
             PreviewNextButton.Content = I18n.Tr("下一张") + " ›";
             SetPreviewNavVisible(_previewImages.Count > 1);
             LoadPreviewImage();
+            if (known == null)
+                FillPreviewSiblingsAsync(gen, path, dir, isVideo: false);
         }
         else if (VideoExts.Contains(ext))
         {
@@ -2481,23 +2679,15 @@ public partial class MediaLibPage : UserControl
             _previewImages = [];
             _previewVideoMode = true;
             // 同文件夹视频按名称排序组成播放队列，从点击的这首开始，支持上一/下一个与自动续播
-            var dir = Path.GetDirectoryName(path)!;
-            try
-            {
-                _previewVideos = Directory.GetFiles(dir)
-                    .Where(f => VideoExts.Contains(Path.GetExtension(f).ToLowerInvariant()))
-                    .OrderBy(f => f, StringComparer.OrdinalIgnoreCase)
-                    .ToList();
-            }
-            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
-            {
-                _previewVideos = [path];
-            }
+            var known = SiblingsFromCache(path, dir, VideoExts);
+            _previewVideos = known ?? [path];
             _previewIndex = Math.Max(0, _previewVideos.IndexOf(path));
             PreviewPrevButton.Content = "‹ " + I18n.Tr("上一个");
             PreviewNextButton.Content = I18n.Tr("下一个") + " ›";
             SetPreviewNavVisible(_previewVideos.Count > 1);
             LoadPreviewVideo();
+            if (known == null)
+                FillPreviewSiblingsAsync(gen, path, dir, isVideo: true);
         }
         else
         {
@@ -2506,6 +2696,62 @@ public partial class MediaLibPage : UserControl
         }
         PreviewOverlay.Focus();
     }
+
+    /// <summary>整页预览的代际：开新预览 / 关闭时递增，后台枚举回来据此丢弃过期结果。</summary>
+    private int _previewGen;
+
+    /// <summary>从作品目录的枚举缓存里取同目录、指定扩展名的文件（按完整路径排序，同以前）；缓存里没有该目录返回 null。</summary>
+    private List<string>? SiblingsFromCache(string path, string dir, IEnumerable<string> exts)
+    {
+        var cache = _filesCache;
+        if (cache == null || !cache.TryGet(dir, out var entries))
+            return null;
+        var list = entries.Files.Select(f => f.Path)
+            .Where(f => exts.Contains(Path.GetExtension(f).ToLowerInvariant()))
+            .OrderBy(f => f, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        return list.Contains(path, StringComparer.OrdinalIgnoreCase) ? list : null;
+    }
+
+    /// <summary>后台枚举预览文件的同目录文件，补成翻页列表（不重新加载正在显示的那一个）。</summary>
+    private async void FillPreviewSiblingsAsync(int gen, string path, string dir, bool isVideo)
+    {
+        List<string> list;
+        try
+        {
+            var exts = isVideo ? (IEnumerable<string>)VideoExts : DlsitePage.ImageExts;
+            list = await Task.Run(() => Directory.GetFiles(dir)
+                .Where(f => exts.Contains(Path.GetExtension(f).ToLowerInvariant()))
+                .OrderBy(f => f, StringComparer.OrdinalIgnoreCase)
+                .ToList());
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            return;   // 枚举失败就只看这一个
+        }
+        if (gen != _previewGen || PreviewOverlay.Visibility != Visibility.Visible || isVideo != _previewVideoMode)
+            return;
+        var current = isVideo ? _previewVideos : _previewImages;
+        if (current.Count != 1 || !string.Equals(current[0], path, StringComparison.OrdinalIgnoreCase))
+            return;
+        var index = list.FindIndex(f => string.Equals(f, path, StringComparison.OrdinalIgnoreCase));
+        if (index < 0)
+            return;
+        if (isVideo)
+            _previewVideos = list;
+        else
+            _previewImages = list;
+        _previewIndex = index;
+        SetPreviewNavVisible(list.Count > 1);
+        UpdatePreviewTitle(path, index, list.Count);
+        if (!isVideo)
+            PrefetchPreviewNeighbours();
+    }
+
+    private void UpdatePreviewTitle(string path, int index, int count) =>
+        PreviewTitle.Text = count > 1
+            ? $"{Path.GetFileName(path)}　{index + 1} / {count}"
+            : Path.GetFileName(path);
 
     /// <summary>统一切换顶部"上一张/下一张"与图片两侧覆盖箭头的显示。</summary>
     private void SetPreviewNavVisible(bool visible)
@@ -2521,12 +2767,91 @@ public partial class MediaLibPage : UserControl
         if (_previewImages.Count == 0)
             return;
         var path = _previewImages[_previewIndex];
-        PreviewTitle.Text = _previewImages.Count > 1
-            ? $"{Path.GetFileName(path)}　{_previewIndex + 1} / {_previewImages.Count}"
-            : Path.GetFileName(path);
+        UpdatePreviewTitle(path, _previewIndex, _previewImages.Count);
         var img = new Image { Stretch = Stretch.Uniform, Tag = path };
         PreviewContent.Child = img;
-        LoadImageAsync(img, path, 0);   // 整页预览用原始尺寸，后台解码避免大图卡顿
+        ShowPreviewImageAsync(img, path);
+        PrefetchPreviewNeighbours();
+    }
+
+    // ---------- 整页预览的解码 ----------
+    //
+    // 以前按原始尺寸解码（几千像素的原图一张就是上百 MB 位图）、不缓存，左右翻页每张都从盘上重读重解。
+    // 现在按视口宽 × DPI 解（封顶 PreviewMaxDecode，只缩不放），留最近几张，并在后台预解前后各一张。
+    // 不进 ThumbnailCache：那边按字节限额管卡片缩略图，几张整页大图就能把它挤空。
+
+    private const int PreviewMaxDecode = 2560;
+    private const int PreviewCacheSize = 4;   // 当前 + 前后各一张，再多留一张给来回翻
+    private readonly List<(string Key, BitmapSource Bmp)> _previewBmpCache = [];   // 最近用的在末尾
+    private readonly Dictionary<string, Task<BitmapSource?>> _previewDecoding = new();
+
+    /// <summary>整页预览的解码宽：视口像素宽，封顶 2560。</summary>
+    private int PreviewDecodeWidth()
+    {
+        var w = PreviewContent.ActualWidth > 0 ? PreviewContent.ActualWidth : ActualWidth;
+        var dpi = VisualTreeHelper.GetDpi(this).DpiScaleX;
+        return Math.Clamp((int)Math.Ceiling(w * dpi), 800, PreviewMaxDecode);
+    }
+
+    /// <summary>取（或后台解码）一张预览图。全部在 UI 线程调度，解码本身在线程池；同一张图同时只解一次。</summary>
+    private Task<BitmapSource?> GetPreviewBitmapAsync(string path, int width)
+    {
+        var key = $"{path}|{width}";
+        var i = _previewBmpCache.FindIndex(c => c.Key == key);
+        if (i >= 0)
+        {
+            var hit = _previewBmpCache[i];
+            _previewBmpCache.RemoveAt(i);
+            _previewBmpCache.Add(hit);
+            return Task.FromResult<BitmapSource?>(hit.Bmp);
+        }
+        if (_previewDecoding.TryGetValue(key, out var running))
+            return running;
+        var task = DecodePreviewAsync(key, path, width);
+        if (!task.IsCompleted)   // 已同步完成的（极快的小图）它自己的 finally 已经走过，不能再登记
+            _previewDecoding[key] = task;
+        return task;
+    }
+
+    private async Task<BitmapSource?> DecodePreviewAsync(string key, string path, int width)
+    {
+        BitmapSource? bmp;
+        try
+        {
+            bmp = await Task.Run(() => ImageThumb.DecodeFile(path, width));
+        }
+        finally
+        {
+            _previewDecoding.Remove(key);
+        }
+        if (bmp != null)
+        {
+            _previewBmpCache.Add((key, bmp));
+            while (_previewBmpCache.Count > PreviewCacheSize)
+                _previewBmpCache.RemoveAt(0);
+        }
+        return bmp;
+    }
+
+    private async void ShowPreviewImageAsync(Image img, string path)
+    {
+        var bmp = await GetPreviewBitmapAsync(path, PreviewDecodeWidth());
+        if (bmp != null && ReferenceEquals(img.Tag, path) && ReferenceEquals(PreviewContent.Child, img))
+            img.Source = bmp;
+    }
+
+    /// <summary>后台预解当前图的前后各一张，翻页时直接出图。</summary>
+    private void PrefetchPreviewNeighbours()
+    {
+        var count = _previewImages.Count;
+        if (_previewVideoMode || count < 2)
+            return;
+        var width = PreviewDecodeWidth();
+        foreach (var delta in new[] { 1, -1 })
+        {
+            var neighbour = _previewImages[((_previewIndex + delta) % count + count) % count];
+            _ = GetPreviewBitmapAsync(neighbour, width);
+        }
     }
 
     /// <summary>加载视频播放队列中当前索引的视频；订阅自然结束以自动续播下一个。</summary>
@@ -2585,6 +2910,8 @@ public partial class MediaLibPage : UserControl
         _previewImages = [];
         _previewVideos = [];
         _previewVideoMode = false;
+        _previewGen++;              // 在途的同目录枚举作废
+        _previewBmpCache.Clear();   // 整页大图占内存，关掉预览就放掉（在途的预解回来会再放进几张，下次关时再清）
         PreviewContent.Child = null;
         PreviewOverlay.Visibility = Visibility.Collapsed;
     }

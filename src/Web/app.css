@@ -18,8 +18,9 @@
   button { font-family: inherit; }
 
   header {
-    position: sticky; top: 0; z-index: 30; background: rgba(27,27,31,.96);
-    backdrop-filter: blur(8px); border-bottom: 1px solid var(--line);
+    /* 不透明底色，不用 backdrop-filter：吸顶条下面滚过大片封面时，模糊每帧都要重算，滚动掉帧 */
+    position: sticky; top: 0; z-index: 30; background: var(--bg);
+    border-bottom: 1px solid var(--line);
     padding: 8px max(12px, env(safe-area-inset-left));
   }
   .topbar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
@@ -84,7 +85,7 @@
      并按所处位置标 bar-lead / stack-top|mid|bot。 */
   .toolbar { display: flex; gap: 8px; flex-wrap: wrap; align-items: center;
              position: sticky; top: var(--topbar-h, 52px); z-index: 20;
-             background: rgba(27,27,31,.96); backdrop-filter: blur(8px);
+             background: var(--bg);   /* 同 header：不透明底色，不用 backdrop-filter */
              border-bottom: 1px solid var(--line);
              margin: 0 calc(-1 * var(--pad)) 12px; padding: 8px var(--pad); }
   /* 叠起来的那几条之间不留外边距，上一条的下边框即分隔线 */
@@ -139,7 +140,7 @@
                        background: none; border: none; color: var(--muted); cursor: pointer;
                        font-size: 13px; line-height: 1; opacity: .35; transition: opacity .12s; }
   .group-card:hover .gedit { opacity: .9; }
-  .group-card .gedit:hover { color: var(--fg); opacity: 1; }
+  .group-card .gedit:hover { color: var(--text); opacity: 1; }
   /* 右侧信息块：min-width:0 才允许长社团名在 flex 里收缩换行，否则会把卡片撑破 */
   .group-card .ginfo { flex: 1 1 auto; min-width: 0; }
   .group-card .gt { font-weight: 600; font-size: 15px; word-break: break-word; }
@@ -175,7 +176,9 @@
   .cover .dislike.on { background: rgba(220,60,60,.92); opacity: 1; filter: none; }
   .cover .dislike:disabled { cursor: default; opacity: .4; }
   /* 已在库作品：置灰降亮，仍可点击 */
-  .card.dim { opacity: .5; filter: grayscale(.9); }
+  /* 滤镜只加在封面图上：整卡 filter 会让每张置灰卡单独合成一层，社团网格几百张时滚动发卡 */
+  .card.dim { opacity: .5; }
+  .card.dim .cover img, .card.dim .badge { filter: grayscale(.9); }
   .card.dim:hover { border-color: var(--line); }
 
   /* ---------- FANBOX 分区 ---------- */
@@ -189,7 +192,7 @@
   .fb-selinfo { flex: 1 1 auto; color: var(--muted); font-size: 13px; }
   .detail h1.fb-subtitle { font-size: 17px; margin: 22px 0 10px; }
   /* 作品详情的正文：保留站上的换行，长段落也不撑破栅格 */
-  .fb-body { white-space: pre-wrap; word-break: break-word; color: var(--fg); font-size: 13.5px; line-height: 1.75; }
+  .fb-body { white-space: pre-wrap; word-break: break-word; color: var(--text); font-size: 13.5px; line-height: 1.75; }
   /* 非图片附件（压缩包 / PDF / 视频）：只列名字，下载仍走入队 */
   .fb-files { display: flex; flex-direction: column; gap: 6px; }
   .fb-file { background: var(--surface2, #1b1b22); border: 1px solid var(--line); border-radius: 6px;
@@ -369,6 +372,7 @@
   .pill { display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: 12px; }
   .mini { background: var(--surface2); border: 1px solid var(--line); color: var(--text);
           border-radius: 6px; padding: 3px 8px; font-size: 12px; cursor: pointer; }
+  a.mini { display: inline-block; text-decoration: none; }   /* 「源站页面」等链接按钮：长得同 button.mini */
   .mini.danger { color: #f87171; border-color: #6b3030; }
   .mini.danger:hover { border-color: #f87171; }
   .ferr { color: #f87171; font-size: 12px; padding: 0 0 6px 4px; word-break: break-word; }

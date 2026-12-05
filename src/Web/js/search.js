@@ -215,7 +215,7 @@ async function runWorkSearch(id) {
   updateBackListBtn();   // 工具栏"返回作品列表"按钮据 makerReturnId 显示/隐藏
   const box = $('workPane'); box.innerHTML = '<div class="empty"><span class="spin"></span> 正在查询…</div>';
   let d;
-  try { d = await api('/api/search?id=' + enc(id)); } catch (e) { return; }
+  try { d = await api('/api/search?id=' + enc(id)); } catch (e) { if (gen === workGen && e.message !== 'unauth') showLoadFailed(box); return; }
   if (gen !== workGen) return;
   const showEmpty = (msg) => { box.innerHTML = ''; box.appendChild(el('div', 'empty', msg)); };
   if (d.error) { showEmpty(d.error); return; }
@@ -343,9 +343,11 @@ async function runGridSearch(src) {
   if (autoAllBtn) { autoAllBtn.textContent = '自动下载：关'; autoAllBtn.classList.remove('on'); autoAllBtn.style.display = ''; makerState.autoAllBtn = autoAllBtn; }
   const grid = el('div', 'grid cards'); box.appendChild(grid); makerState.grid = grid;
   const sentinel = el('div'); sentinel.style.height = '1px'; box.appendChild(sentinel);
+  const s = makerState;
   await loadMakerPage();
-  const io = new IntersectionObserver(es => { if (es[0].isIntersecting) loadMakerPage(); });
-  io.observe(sentinel); makerState.io = io;
+  // 已换了新搜索 / 首页就失败（哨兵随 #makerPane 一起清掉）/ 只有一页：都不必再挂翻页监听
+  if (makerState !== s || !s.hasMore || !sentinel.isConnected) return;
+  s.io = pagedObserver(sentinel, loadMakerPage, () => makerState === s && s.hasMore);
 }
 async function loadMakerPage() {
   const s = makerState; if (!s || s.loading || !s.hasMore) return;
@@ -355,7 +357,12 @@ async function loadMakerPage() {
     d = s.catalogUrl
       ? await api(`/api/catalog?url=${enc(s.catalogUrl)}&page=${s.page + 1}`)
       : await api(`/api/maker?id=${enc(s.id)}&page=${s.page + 1}`);
-  } catch (e) { s.loading = false; return; }
+  } catch (e) {
+    s.loading = false;
+    if (makerState === s && s.page === 0 && e.message !== 'unauth') { showLoadFailed($('makerPane')); const a = $('autoAllBtn'); if (a) a.style.display = 'none'; syncDlWatchBtn(false); }
+    return false;
+  }
+  if (makerState !== s) { s.loading = false; return; }   // 已换了新搜索：旧结果不往新页面上画
   if (d.error || !d.works || !d.works.length) {
     if (s.page === 0) { const mp = $('makerPane'); mp.innerHTML = ''; mp.appendChild(el('div', 'empty', d.error || (s.catalogUrl ? '未找到作品' : '未找到该社团的作品'))); const a = $('autoAllBtn'); if (a) a.style.display = 'none'; syncDlWatchBtn(false); }
     s.hasMore = false; s.loading = false; if (s.io) s.io.disconnect(); return;
@@ -425,25 +432,31 @@ async function loadMakerPage() {
     s.grid.appendChild(c);
   });
   s.countText = `${s.grid.children.length} 个作品`;
-  $('count').textContent = s.countText;
+  if ($('makerPane').style.display !== 'none') $('count').textContent = s.countText;   // 正看着帖子列表时别把计数行改掉
   s.loading = false;
   if (!s.hasMore && s.io) s.io.disconnect();
   runMakerScans();
   if (hasDownloading) startMakerDownPoll();
 }
-// 把下载列表聚合状态写回社团卡片角标（每秒，镜像 /api/downloads 的分组状态），无活动下载即止
+// 把下载列表聚合状态写回社团卡片角标（每 2 秒，镜像 /api/downloads 的分组状态）。
+// 页面在后台 / 社团网格没在显示（换了来源、进了帖子列表）时这一轮跳过；网格里的作品都不在下载列表里了即止
 async function startMakerDownPoll() {
   const s = makerState;
   if (!s || s.dlPolling) return;
   s.dlPolling = true;
+  const wait = () => new Promise(r => setTimeout(r, 2000));
   while (true) {
     if (makerState !== s || section !== 'search') break;
+    const mp = $('makerPane');
+    if (document.hidden || !mp || !mp.offsetParent || mp.style.display === 'none') { await wait(); continue; }
     let d;
     try { d = await api('/api/downloads?all=1'); } catch (e) { break; }
     if (makerState !== s) break;
     const map = {}; (d.groups || []).forEach(g => { map[g.id] = g; });
+    let any = false;
     Object.keys(s.cards).forEach(id => {
       const g = map[id]; if (!g) return;
+      any = true;
       const b = s.cards[id];
       b.dataset.dl = '1';
       b.textContent = g.statusText;
@@ -451,8 +464,8 @@ async function startMakerDownPoll() {
       b.style.color = g.color;
       const card = b.closest('.card'); if (card) card.classList.add('dim');   // 下载中/等待下载：无需 AS 搜索 → 置灰
     });
-    if (!(d.groups || []).length) break;   // 无活动下载则停止轮询
-    await new Promise(r => setTimeout(r, 1000));
+    if (!any) break;   // 网格里的作品都不在下载列表里了，停止轮询
+    await wait();
   }
   s.dlPolling = false;
 }
@@ -531,7 +544,9 @@ function fmtRemain(ms) {
 }
 function tickAsCd() {
   const now = Date.now();
-  asCd = asCd.filter(it => document.body.contains(it.badge));   // 卡片随视图切换被移除即自动淘汰
+  asCd = asCd.filter(it => it.badge.isConnected);   // 卡片随视图切换被移除即自动淘汰
+  if (!asCd.length) { if (asCdTimer) { clearInterval(asCdTimer); asCdTimer = null; } return; }
+  if (document.hidden) return;   // 页面在后台：不必每秒改字，回到前台下一跳即按当前时间补上
   asCd.forEach(it => { it.badge.textContent = `AS·无 ${fmtRemain(it.until - now)}`; });
   if (!asCd.length && asCdTimer) { clearInterval(asCdTimer); asCdTimer = null; }
 }
@@ -658,7 +673,8 @@ async function autoDownload(id, badge, btn, preTarget) {
     startMakerDownPoll();
   } else { btn.disabled = false; btn.textContent = orig; await uiAlert('自动下载失败：' + (r.error || r.message || '')); }
 }
-async function enqueue(id, urls, card, st) {
+function enqueue(id, urls, card, st) { return once('enqueue:' + id, () => enqueueNow(id, urls, card, st)); }
+async function enqueueNow(id, urls, card, st) {
   const d = await api('/api/downtargets');
   let lib = '', folder = '';
   if (d.libs.length) {

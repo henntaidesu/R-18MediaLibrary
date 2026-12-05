@@ -215,7 +215,7 @@ public static class FanboxSource
             return await FantiaApi.GetImageAsync(url);
         if (FanboxOfficialApi.IsOfficialUrl(url) || FanboxOfficialApi.IsPximgUrl(url))
             return await FanboxOfficialApi.GetImageAsync(url);
-        using var client = Http.CreateClient(TimeSpan.FromSeconds(20), PawchiveApi.UserAgent);
+        var client = PawchiveApi.Client(TimeSpan.FromSeconds(20));   // 共用客户端，勿 Dispose
         using var resp = await client.GetAsync(url);
         resp.EnsureSuccessStatusCode();
         return (await resp.Content.ReadAsByteArrayAsync(), resp.Content.Headers.ContentType?.MediaType ?? "");

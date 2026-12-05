@@ -75,8 +75,8 @@ public static class PixivWatchService
 
     private static readonly object Sync = new();
     private static CancellationTokenSource? _cts;
-    private static bool _busy;
-    private static string _status = "";
+    /// <summary>单实例串行闸：忙时手动检查 / Kick 排队，见 <see cref="WatchGate"/>。</summary>
+    private static readonly WatchGate Gate = new("pixiv 收藏监控检查");
 
     private const string Columns =
         "\"user_id\", \"user_name\", \"interval_min\", \"enabled\", \"last_check\", \"last_bookmark\", " +
@@ -96,16 +96,14 @@ public static class PixivWatchService
         return rows is { Count: > 0 } ? Map(rows[0]) : null;
     }
 
-    public static (bool Busy, string Status) State()
-    {
-        lock (Sync)
-            return (_busy, _status);
-    }
+    public static (bool Busy, string Status) State() => Gate.State();
 
     /// <summary>不在检查时的常驻提示；两端共用。</summary>
-    public static string IdleSummary()
+    public static string IdleSummary() => IdleSummary(All());
+
+    /// <summary>同上，用调用方已查好的监控列表。</summary>
+    public static string IdleSummary(List<PixivWatch> all)
     {
-        var all = All();
         if (all.Count == 0)
             return "";
         var live = all.Count(w => w.Enabled);
@@ -227,30 +225,30 @@ public static class PixivWatchService
         }
     }
 
-    /// <summary>立刻扫一遍到点的监控；正在检查时是空操作。</summary>
+    /// <summary>立刻扫一遍到点的监控；正在检查时排到这一轮之后。</summary>
     public static void Kick()
     {
         if (!AppConfig.PixivWatchEnabled)
             return;
-        _ = RunExclusiveAsync(SweepDueAsync, LoopToken());
+        _ = Gate.RunAsync("sweep", SweepDueAsync, LoopToken());
     }
 
     /// <summary>手动「立即检查」某个账号（不受总开关与到点与否影响）。</summary>
     public static Task CheckNowAsync(string userId) =>
-        RunExclusiveAsync(async ct =>
+        Gate.RunAsync("one:" + userId, async ct =>
         {
             if (Get(userId) is { } w)
-                await CheckOneAsync(w, ct);
+                await SafeCheckAsync(w, ct);
         }, LoopToken());
 
     /// <summary>手动「立即检查全部」（含已暂停的条目）。</summary>
     public static Task CheckAllAsync() =>
-        RunExclusiveAsync(async ct =>
+        Gate.RunAsync("all", async ct =>
         {
             foreach (var w in All())
             {
                 ct.ThrowIfCancellationRequested();
-                await CheckOneAsync(w, ct);
+                await SafeCheckAsync(w, ct);
             }
         }, LoopToken());
 
@@ -272,7 +270,7 @@ public static class PixivWatchService
             while (!ct.IsCancellationRequested)
             {
                 if (AppConfig.PixivWatchEnabled)
-                    await RunExclusiveAsync(SweepDueAsync, ct);
+                    await Gate.RunAsync("sweep", SweepDueAsync, ct, queue: false);   // 忙就等下一个整分
                 await Task.Delay(Tick, ct);
             }
         }
@@ -291,38 +289,28 @@ public static class PixivWatchService
         foreach (var w in All().Where(w => w.Enabled && DueAt(w) <= DateTime.Now))
         {
             ct.ThrowIfCancellationRequested();
-            await CheckOneAsync(w, ct);
+            await SafeCheckAsync(w, ct);
         }
     }
 
-    private static async Task RunExclusiveAsync(Func<CancellationToken, Task> body, CancellationToken ct)
+    /// <summary>
+    /// 检查一个账号，出了意外也照样写 last_check 与结果（不写则每个整分都会重查一遍）。
+    /// 水位线不在这里动：已推进的是成批入队后推的，没推进的下一轮重新发现。
+    /// </summary>
+    private static async Task SafeCheckAsync(PixivWatch w, CancellationToken ct)
     {
-        lock (Sync)
-        {
-            if (_busy)
-                return;
-            _busy = true;
-            _status = "正在准备…";
-        }
         try
         {
-            await body(ct);
+            await CheckOneAsync(w, ct);
         }
         catch (OperationCanceledException)
         {
-            // 正常取消
+            throw;
         }
         catch (Exception e)
         {
-            Logger.Error(e, "pixiv 收藏监控检查");
-        }
-        finally
-        {
-            lock (Sync)
-            {
-                _busy = false;
-                _status = "";
-            }
+            Logger.Error(e, $"pixiv 收藏监控检查 {w.UserId}");
+            Save(w.UserId, lastCheck: Now(), lastResult: "检查出错：" + e.Message);
         }
     }
 
@@ -502,11 +490,7 @@ public static class PixivWatchService
         Db.Execute($"UPDATE \"pixiv_watch\" SET {string.Join(", ", sets)} WHERE \"user_id\" = @u", args.ToArray());
     }
 
-    private static void SetStatus(string text)
-    {
-        lock (Sync)
-            _status = text;
-    }
+    private static void SetStatus(string text) => Gate.SetStatus(text);
 
     private static string Now() => DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
 

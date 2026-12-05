@@ -54,15 +54,64 @@ public static class WebServer
 
     private static readonly string[] ImageExts = [".jpg", ".jpeg", ".png", ".gif", ".webp"];
 
-    // 搜索页：番号 → DL API 作品数据缓存，供加入下载时写 works 表（避免重复请求）。
-    private static readonly ConcurrentDictionary<string, DlWork?> SearchCache = new();
+    // 搜索页：番号 → DL API 作品数据缓存，供加入下载时写 works 表（避免重复请求）。有上限，见 BoundedCache
+    private static readonly BoundedCache<DlWork?> SearchCache = new(500);
     // 已尝试补齐元数据（作品名等）的番号，避免下载页每秒轮询重复拉取 DL API
-    private static readonly ConcurrentDictionary<string, byte> MetaBackfilled = new();
+    private static readonly BoundedCache<byte> MetaBackfilled = new(5000);
+
+    /// <summary>
+    /// 有上限的内存表：超出上限按写入先后丢掉最早的。上面两张表以前只增不减，常驻进程会一直涨；
+    /// 丢掉的只是缓存 / 去重标记，最坏多查一次 DL API。接口与 ConcurrentDictionary 那几个用法保持一致。
+    /// </summary>
+    private sealed class BoundedCache<TValue>(int capacity)
+    {
+        private readonly ConcurrentDictionary<string, TValue> _map = new();
+        private readonly ConcurrentQueue<string> _order = new();
+
+        public TValue? GetValueOrDefault(string key) => _map.TryGetValue(key, out var v) ? v : default;
+
+        public TValue this[string key]
+        {
+            set
+            {
+                if (_map.TryAdd(key, value))
+                    Added(key);
+                else
+                    _map[key] = value;
+            }
+        }
+
+        public bool TryAdd(string key, TValue value)
+        {
+            if (!_map.TryAdd(key, value))
+                return false;
+            Added(key);
+            return true;
+        }
+
+        public bool TryRemove(string key, out TValue? value)
+        {
+            var ok = _map.TryRemove(key, out var v);
+            value = v;
+            return ok;
+        }
+
+        private void Added(string key)
+        {
+            _order.Enqueue(key);
+            // 队列里可能留着已删掉的键（删了又加），队列本身也限一下长，免得只涨不减
+            while ((_map.Count > capacity || _order.Count > capacity * 2) && _order.TryDequeue(out var old))
+                _map.TryRemove(old, out _);
+        }
+    }
     // 自动下载"搜索可用下载连接"串行闸：同一时间只解析一个作品，其余排队等待（占位行已入库，故排队中的作品仍显示在下载列表）
     private static readonly SemaphoreSlim ResolveGate = new(1, 1);
 
     private static readonly Regex WorkIdRe = new(@"^(?:RJ|BJ|VJ)\d+$", RegexOptions.Compiled);
     private static readonly Regex MakerIdRe = new(@"^RG\d+$", RegexOptions.Compiled);
+    // 任一来源的作品号（DLsite RJ/BJ/VJ、fanbox FB、Fantia FT、E-Hentai EH、pixiv PX），只含字母数字
+    private static readonly Regex AnyWorkIdRe =
+        new(@"^(?:RJ|BJ|VJ|FB|FT|EH|PX)\d+$", RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     // download_list.status → (显示文本, 颜色)
     private static readonly Dictionary<string, (string Text, string Color)> StatusMap = new()
@@ -77,16 +126,16 @@ public static class WebServer
     };
 
     // 设置页可写入的 section/key 白名单（web_server 段不允许从网页改，避免自我锁死）。
+    // 下载缓存目录、代理、图床地址 / Token 也只能在桌面端改：改到别处等于把下载文件、全部明文流量
+    // 或图床凭据送去别人那里（安全审计 S5 / S8）。
     private static readonly HashSet<string> SettingsWhitelist =
     [
-        "downpath/downpath",
         "down_list/auto_download", "down_list/auto_unzip", "down_list/download_processes",
         "down_list/min_speed", "down_list/speed_limit",
         "free_host/enabled", "free_host/interval",
-        "proxy/openproxy", "proxy/host", "proxy/port", "proxy/type",
         "debrid/api_key", "language/lang", "loglevel/level", "encoding/encoding",
         "unzip/passwords",
-        "image_host/enabled", "image_host/base_url", "image_host/project", "image_host/token",
+        "image_host/enabled", "image_host/project",
     ];
 
     // ---------- 生命周期 ----------
@@ -99,6 +148,7 @@ public static class WebServer
             Stop();
             _authRequired = password.Length > 0;
             _expectedToken = _authRequired ? Sha256Hex(password) : "";
+            ResetPasswordSessions();
             try
             {
                 _listener = new TcpListener(IPAddress.Any, port);
@@ -157,8 +207,19 @@ public static class WebServer
             {
                 break;  // 监听器已关闭
             }
+            // 并发连接封顶：读请求头是同步逐字节读，几百条慢连接（slowloris）就能把线程池占满
+            if (Interlocked.Increment(ref _openConnections) > MaxConnections)
+            {
+                Interlocked.Decrement(ref _openConnections);
+                try { client.Close(); } catch (Exception) { }
+                continue;
+            }
             // 交给线程池起步（同步读请求头不占用 accept 线程），进入外部网络调用后 await 又会让出线程
-            _ = Task.Run(() => HandleClientAsync(client));
+            _ = Task.Run(async () =>
+            {
+                try { await HandleClientAsync(client); }
+                finally { Interlocked.Decrement(ref _openConnections); }
+            });
         }
     }
 
@@ -176,6 +237,7 @@ public static class WebServer
                 var request = ReadRequest(stream);
                 if (request == null)
                     return;
+                request.Remote = (client.Client.RemoteEndPoint as IPEndPoint)?.Address;
                 // 路由异步到底：处理链路中的外部网络调用（debrid/dlsite/asmr）await 让出线程池线程，
                 // 多客户端并发访问时线程不被阻塞、响应不排队。
                 await RouteAsync(stream, request);
@@ -195,15 +257,31 @@ public static class WebServer
         public Dictionary<string, string> Query = new(StringComparer.OrdinalIgnoreCase);
         public Dictionary<string, string> Headers = new(StringComparer.OrdinalIgnoreCase);
         public byte[] Body = [];
+        /// <summary>对端地址（经门户代理时是门户那台机器）。</summary>
+        public IPAddress? Remote;
     }
+
+    /// <summary>同时打开的连接上限（含播放中的视频 / 串流长连接）。</summary>
+    private const int MaxConnections = 256;
+    private static int _openConnections;
+
+    /// <summary>读完整个请求（头 + 体）的总时限：ReceiveTimeout 只管单次读，每 14 秒滴一个字节就能永远占着连接。</summary>
+    private static readonly TimeSpan RequestReadDeadline = TimeSpan.FromSeconds(30);
 
     private static Request? ReadRequest(NetworkStream stream)
     {
+        var started = System.Diagnostics.Stopwatch.StartNew();
         // 读到 \r\n\r\n 为止即为请求头
+        // 套一层缓冲再逐字节找结束标记：NetworkStream.ReadByte 每个字节都是一次 recv 系统调用（1KB 的头就是上千次）。
+        // 预读多出来的字节只可能是请求体，下面也从这层缓冲读；之后不会再有字节——每个连接只处理一个请求，
+        // WebSocket 客户端也要等到 101 才发帧。不 Dispose：那会连 NetworkStream 一起关掉
+        var input = new BufferedStream(stream, 8192);
         var header = new List<byte>(1024);
         int b;
-        while ((b = stream.ReadByte()) != -1)
+        while ((b = input.ReadByte()) != -1)
         {
+            if (started.Elapsed > RequestReadDeadline)
+                return null;
             header.Add((byte)b);
             var n = header.Count;
             if (n >= 4 && header[n - 4] == 13 && header[n - 3] == 10 &&
@@ -252,8 +330,8 @@ public static class WebServer
             var read = 0;
             while (read < len)
             {
-                var got = stream.Read(body, read, len - read);
-                if (got <= 0)
+                var got = input.Read(body, read, len - read);
+                if (got <= 0 || started.Elapsed > RequestReadDeadline)
                     break;
                 read += got;
             }
@@ -278,6 +356,9 @@ public static class WebServer
 
     // ---------- 路由 ----------
 
+    /// <summary>静态资源的 ETag（URL 路径 → 内容 SHA256 前 32 位十六进制，带引号）：资源进程内不变，各算一次。</summary>
+    private static readonly ConcurrentDictionary<string, string> AssetETags = new(StringComparer.OrdinalIgnoreCase);
+
     private static async Task RouteAsync(NetworkStream stream, Request req)
     {
         // 防 DNS 重绑定：仅允许通过 IP 直连或 localhost 访问（本程序对外只用 IP 地址宣告）。
@@ -295,8 +376,18 @@ public static class WebServer
         if (WebAssets.TryGet(path, out var assetBytes, out var assetType))
         {
             // SPA 的 html/css/js 是嵌到 exe 里的，随程序版本一起变；文件名又不带版本号，
-            // 浏览器一缓存就会在升级后继续跑旧页面（看不到新加的设置项）。禁掉缓存，局域网重取不值钱。
-            WriteBytes(stream, 200, "OK", assetType, assetBytes, ("Cache-Control", "no-store"));
+            // 浏览器一缓存就会在升级后继续跑旧页面（看不到新加的设置项）。所以不给有效期（no-cache = 每次都回来问），
+            // 但带上按内容算的强 ETag：没变就回 304 不带正文——手机每次打开不必把十几个脚本 + 样式整份重下，
+            // 升级后内容变了 ETag 跟着变，照样立刻拿到新版。index.html 同样走这条，故升级必然生效。
+            var etag = AssetETags.GetOrAdd(path, _ => "\"" + Convert.ToHexString(SHA256.HashData(assetBytes))[..32] + "\"");
+            if (req.Headers.GetValueOrDefault("If-None-Match") is { Length: > 0 } inm &&
+                inm.Split(',').Any(t => t.Trim() == etag || t.Trim() == "*"))
+            {
+                WriteBytes(stream, 304, "Not Modified", assetType, [],
+                    ("Cache-Control", "no-cache"), ("ETag", etag));
+                return;
+            }
+            WriteBytes(stream, 200, "OK", assetType, assetBytes, ("Cache-Control", "no-cache"), ("ETag", etag));
             return;
         }
         if (path == "/api/state")
@@ -307,6 +398,7 @@ public static class WebServer
                 needLogin = AuthRequired && !Authed(req),
                 password = _authRequired,                 // 登录页据此决定画不画密码框
                 sso = PortalSso.Active,                   // 程序这边开了单点登录才画「门户登录」按钮
+                allowExe = AppConfig.WebAllowExe,         // 桌面端开了「网页运行程序」才让点 exe
                 user = user == null ? null : new { username = user.Username, display = user.DisplayName },
             });
             return;
@@ -318,6 +410,7 @@ public static class WebServer
         }
         if (path == "/api/logout")
         {
+            RevokePasswordSession(GetCookie(req, "dasd_auth"));
             WriteJson(stream, 200, new { ok = true },
                 ("Set-Cookie", "dasd_auth=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax"),
                 ("Set-Cookie", $"{PortalSso.SessionCookie}=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax"));
@@ -342,6 +435,34 @@ public static class WebServer
         if (!Authed(req))
         {
             WriteJson(stream, 401, new { error = "unauthorized" });
+            return;
+        }
+
+        // 防跨站请求伪造：改状态的请求只认「POST + application/json + 同源 Origin」。
+        // 跨站网页发 application/json 必须先过 CORS 预检（本服务从不回 CORS 头，预检必败），也伪造不了 Origin；
+        // 没设密码时这是挡住「随手打开的网页去删作品 / 运行程序」的唯一一道闸。
+        if ((req.Method != "GET" || WriteRoutes.Contains(path)) && !IsTrustedWrite(req))
+        {
+            WriteJson(stream, 403, new { ok = false, error = "forbidden request", message = "请求被拒绝" });
+            return;
+        }
+        // 没设访问密码（也没开单点登录）时局域网里谁都能进来：高危操作只让本机做
+        if (!AuthRequired && LocalOnlyWhenOpen.Contains(path) &&
+            (path != "/api/settings" || req.Method == "POST") &&
+            !(req.Remote != null && IPAddress.IsLoopback(req.Remote)))
+        {
+            const string msg = "未设置访问密码，该操作只能在本机进行；请在桌面端 系统设置 → 外部访问 设置访问密码";
+            WriteJson(stream, 403, new { ok = false, error = msg, message = msg });
+            return;
+        }
+        // 经门户单点登录进来、但不是门户管理员的用户：同一批高危操作不给做（看、播放、下载照常）。
+        // 用访问密码登录的人等同管理员（密码是机主给的）
+        if (LocalOnlyWhenOpen.Contains(path) && (path != "/api/settings" || req.Method == "POST") &&
+            !(_authRequired && GetCookie(req, "dasd_auth") is { Length: > 0 } pw && PasswordSessionValid(pw)) &&
+            SessionUser(req) is { IsAdmin: false })
+        {
+            const string msg = "该操作需要门户管理员权限";
+            WriteJson(stream, 403, new { ok = false, error = msg, message = msg });
             return;
         }
 
@@ -396,6 +517,7 @@ public static class WebServer
                 case "/api/research": ApiResearch(stream, req); break;
                 case "/api/clearall": ApiClearAll(stream); break;
                 case "/api/clearnolink": ApiClearNoLink(stream); break;
+                case "/api/clearinvalid": WriteJson(stream, 200, new { ok = true, count = DownloadListActions.ClearInvalid() }); break;
                 case "/api/downloaded": ApiDownloaded(stream); break;
                 case "/api/mark": ApiMark(stream, req); break;
                 case "/api/dislike": ApiDislike(stream, req); break;
@@ -468,6 +590,99 @@ public static class WebServer
         }
     }
 
+    /// <summary>
+    /// 只认 POST 的改状态接口（GET 一律拒绝，免得一个链接 / &lt;img&gt; 就能触发）。
+    /// 其余接口用 GET 读数据；凡是非 GET 的请求也一样要过 <see cref="IsTrustedWrite"/>。
+    /// </summary>
+    private static readonly HashSet<string> WriteRoutes =
+    [
+        "/api/makeralias", "/api/makersettings", "/api/toggle", "/api/movework", "/api/delwork", "/api/runexe",
+        "/api/enqueue", "/api/autodownload", "/api/combine", "/api/checkhost",
+        "/api/engine", "/api/reparse", "/api/reparseall", "/api/pausework", "/api/resumework",
+        "/api/deletework", "/api/research", "/api/clearall", "/api/clearnolink", "/api/clearinvalid", "/api/mark", "/api/dislike",
+        "/api/fanbox/enqueue", "/api/account/check", "/api/account/logout",
+        "/api/fanbox/watch/add", "/api/fanbox/watch/update", "/api/fanbox/watch/check", "/api/fanbox/watch/config",
+        "/api/pixiv/watch/add", "/api/pixiv/watch/update", "/api/pixiv/watch/check", "/api/pixiv/watch/config",
+        "/api/dlsite/watch/add", "/api/dlsite/watch/update", "/api/dlsite/watch/check", "/api/dlsite/watch/config",
+        "/api/eh/enqueue", "/api/px/enqueue",
+        "/api/debridtest", "/api/debridkey", "/api/imagehost/test", "/api/imagehost/migrate",
+        "/api/lib/create", "/api/lib/delete", "/api/lib/update", "/api/lib/addfolder", "/api/lib/removefolder",
+        "/api/lib/editfolder", "/api/lib/scan", "/api/lib/scanall",
+    ];
+
+    /// <summary>
+    /// 没设访问密码时只许本机调用的高危接口：能在本机运行程序、删盘上文件、改媒体库路径，
+    /// 或改动代理 / 下载目录 / 图床这类会把流量和凭据送去别处的设置（/api/settings 只限 POST）。
+    /// </summary>
+    private static readonly HashSet<string> LocalOnlyWhenOpen =
+    [
+        "/api/runexe", "/api/stream", "/api/delwork", "/api/movework", "/api/settings", "/api/debridkey",
+        "/api/imagehost/test", "/api/account/logout",
+        "/api/lib/create", "/api/lib/delete", "/api/lib/update", "/api/lib/addfolder", "/api/lib/removefolder",
+        "/api/lib/editfolder",
+    ];
+
+    /// <summary>
+    /// 改状态的请求是否来自本站页面：POST、Content-Type 为 application/json、Origin（有就）与 Host 同源。
+    /// 浏览器对一切跨站 POST 都会带 Origin；不带 Origin 的只会是 curl 之类的非浏览器客户端，不涉及 CSRF。
+    /// 经门户代理时门户会把 Origin 换成本服务的真实地址，同样能过。
+    /// </summary>
+    private static bool IsTrustedWrite(Request req)
+    {
+        if (req.Method != "POST")
+            return false;
+        if (!req.Headers.TryGetValue("Content-Type", out var ct) ||
+            !ct.TrimStart().StartsWith("application/json", StringComparison.OrdinalIgnoreCase))
+            return false;
+        if (req.Headers.TryGetValue("Origin", out var origin) &&
+            (!Uri.TryCreate(origin, UriKind.Absolute, out var ou) ||
+             !req.Headers.TryGetValue("Host", out var host) ||
+             !string.Equals(ou.Authority, host, StringComparison.OrdinalIgnoreCase)))
+            return false;
+        return true;
+    }
+
+    /// <summary>
+    /// Web 端传来的文件夹路径是否为本机路径。网络路径（\\主机\共享、\\?\UNC\…）一律拒绝，而且要在碰磁盘之前判：
+    /// 光是 Directory.Exists 一个 \\攻击者\share 就会让本机发起 SMB 连接、交出当前 Windows 用户的 NTLM 哈希；
+    /// 媒体库一旦能指到别人的共享，「运行作品里的 exe」就成了运行任意程序。
+    /// </summary>
+    internal static bool IsLocalFolderPath(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+            return false;
+        var p = raw.Trim();
+        if (IsNetworkPath(p) || !Path.IsPathFullyQualified(p))
+            return false;   // 相对路径、「C:foo」这种带盘符的相对路径也不收
+        try { return !IsNetworkPath(Path.GetFullPath(p)); }
+        catch (Exception) { return false; }
+    }
+
+    private const string ExeDisabledMessage =
+        "已关闭网页端运行程序；如需使用，请在桌面端 系统设置 → 外部访问 打开「网页运行程序」";
+
+    /// <summary>路径是否落在某个已登记的本机媒体库文件夹之下（含等于该文件夹）。</summary>
+    private static bool IsUnderMediaLib(string folder)
+    {
+        string full;
+        try { full = Path.GetFullPath(folder).TrimEnd('\\', '/'); }
+        catch (Exception) { return false; }
+        foreach (var lib in AppConfig.ReadMediaLibs())
+            foreach (var f in lib.Folders)
+            {
+                if (!IsLocalFolderPath(f))
+                    continue;
+                var root = Path.GetFullPath(f).TrimEnd('\\', '/');
+                if (full.Equals(root, StringComparison.OrdinalIgnoreCase) ||
+                    full.StartsWith(root + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+                    return true;
+            }
+        return false;
+    }
+
+    private static bool IsNetworkPath(string p) =>
+        p.Length >= 2 && (p[0] == '\\' || p[0] == '/') && (p[1] == '\\' || p[1] == '/');
+
     /// <summary>要不要登录：设了访问密码，或开了门户单点登录（开着单点登录却放任匿名访问就没意义了）。</summary>
     private static bool AuthRequired => _authRequired || PortalSso.Active;
 
@@ -475,9 +690,90 @@ public static class WebServer
     {
         if (!AuthRequired)
             return true;
-        if (_authRequired && GetCookie(req, "dasd_auth") is { } token && TokensEqual(token, _expectedToken))
+        if (_authRequired && GetCookie(req, "dasd_auth") is { Length: > 0 } token && PasswordSessionValid(token))
             return true;
         return SessionUser(req) != null;
+    }
+
+    // ---------- 密码登录的会话 ----------
+    // 以前 Cookie 里放的就是 SHA256(密码)、有效期十年：泄露一次等于永久凭据（还能离线爆破出密码），退出登录也作废不了。
+    // 现在登录发一个随机令牌，库里只存它的哈希 + 过期时间 + 当时密码的标记：退出即删、改密码即全部失效、30 天过期。
+
+    private const int PasswordSessionDays = 30;
+    private static readonly ConcurrentDictionary<string, DateTime> PasswordSessions = new();   // 令牌哈希 → 过期（UTC）
+    private static bool _sessionTableReady;
+
+    /// <summary>当前密码的标记：会话行带着它，改了密码旧会话就对不上。</summary>
+    private static string PasswordTag => _expectedToken.Length >= 16 ? _expectedToken[..16] : _expectedToken;
+
+    private static void EnsureSessionTable()
+    {
+        if (_sessionTableReady)
+            return;
+        Db.Execute("CREATE TABLE IF NOT EXISTS \"web_sessions\" (\"token_hash\" TEXT PRIMARY KEY, \"pw_tag\" TEXT, \"expires\" TEXT)");
+        _sessionTableReady = true;
+    }
+
+    private static string IssuePasswordSession()
+    {
+        EnsureSessionTable();
+        var token = Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
+        var hash = Sha256Hex(token);
+        var exp = DateTime.UtcNow.AddDays(PasswordSessionDays);
+        Db.Execute("INSERT OR REPLACE INTO \"web_sessions\" (\"token_hash\", \"pw_tag\", \"expires\") VALUES (@h, @p, @e)",
+            ("@h", hash), ("@p", PasswordTag), ("@e", exp.ToString("o")));
+        PasswordSessions[hash] = exp;
+        return token;
+    }
+
+    private static bool PasswordSessionValid(string token)
+    {
+        if (token.Length != 64 || !token.All(char.IsAsciiHexDigit))
+            return false;
+        var hash = Sha256Hex(token.ToLowerInvariant());
+        if (PasswordSessions.TryGetValue(hash, out var exp))
+        {
+            if (exp > DateTime.UtcNow)
+                return true;
+            RevokePasswordSession(token);
+            return false;
+        }
+        EnsureSessionTable();
+        if (Db.Scalar("SELECT \"expires\" FROM \"web_sessions\" WHERE \"token_hash\" = @h AND \"pw_tag\" = @p",
+                ("@h", hash), ("@p", PasswordTag)) is string s &&
+            DateTime.TryParse(s, null, System.Globalization.DateTimeStyles.RoundtripKind, out var e) &&
+            e > DateTime.UtcNow)
+        {
+            PasswordSessions[hash] = e;
+            return true;
+        }
+        return false;
+    }
+
+    private static void RevokePasswordSession(string? token)
+    {
+        if (string.IsNullOrEmpty(token))
+            return;
+        var hash = Sha256Hex(token.ToLowerInvariant());
+        PasswordSessions.TryRemove(hash, out _);
+        EnsureSessionTable();
+        Db.Execute("DELETE FROM \"web_sessions\" WHERE \"token_hash\" = @h", ("@h", hash));
+    }
+
+    /// <summary>服务（重新）启动时：清掉内存缓存，库里与当前密码对不上的、过期的会话一并删掉。</summary>
+    private static void ResetPasswordSessions()
+    {
+        PasswordSessions.Clear();
+        try
+        {
+            EnsureSessionTable();
+            Db.Execute("DELETE FROM \"web_sessions\" WHERE \"pw_tag\" != @p OR \"expires\" < @n",
+                ("@p", _authRequired ? PasswordTag : ""), ("@n", DateTime.UtcNow.ToString("o")));
+        }
+        catch (Exception e)
+        {
+            Logger.Error($"清理外部访问会话失败：{e.Message}");
+        }
     }
 
     /// <summary>单点登录进来的用户；没开单点登录时一律不认，关掉开关即让这类会话全部失效。</summary>
@@ -523,8 +819,10 @@ public static class WebServer
         var error = req.Query.GetValueOrDefault("error");
         if (!string.IsNullOrEmpty(error))
         {
-            var desc = req.Query.GetValueOrDefault("error_description") ?? "";
-            WriteRedirect(stream, home + "?sso_error=" + Uri.EscapeDataString($"{error} {desc}".Trim()), clearState);
+            // 只转交 OAuth 规定格式的错误码，不转交 error_description：这两个参数谁都能拼在回调地址上，
+            // 原样带到登录页就成了「借本站之口显示任意文字」（钓鱼话术）。前端按码显示固定文案
+            var code = Regex.IsMatch(error, "^[a-z_]{1,40}$") ? error : "unknown";
+            WriteRedirect(stream, home + "?sso_error=" + Uri.EscapeDataString("oauth:" + code), clearState);
             return;
         }
         try
@@ -539,7 +837,10 @@ public static class WebServer
         catch (PortalSso.SsoException e)
         {
             Logger.Warning($"门户单点登录失败：{e.Message}");
-            WriteRedirect(stream, home + "?sso_error=" + Uri.EscapeDataString(e.Message), clearState);
+            // 详情只进日志（里面有内网地址、token 端点之类），登录页只拿到一个错误码、按码显示固定文案
+            var code = e.Message.Contains("已绑定另一个门户账号") ? "bound"
+                : e.Message.StartsWith("登录状态") ? "expired" : "failed";
+            WriteRedirect(stream, home + "?sso_error=" + code, clearState);
         }
     }
 
@@ -547,21 +848,52 @@ public static class WebServer
         WriteBytes(stream, 303, "See Other", "text/plain; charset=utf-8", [],
             [("Location", location), ("Cache-Control", "no-store"), .. extra]);
 
-    // 登录暴力破解限流：全局共享一个密码，故失败次数按整体计。达到阈值即锁定一个窗口。
-    private const int MaxLoginFails = 10;
+    // 登录暴力破解限流：按来源 IP 计，每分钟最多 MaxLoginAttempts 次尝试，超了锁一个窗口。
+    // 以前是全局计数、且「查锁定」在开头而「记失败」在末尾：并发一大批请求能在计数落账前各试一次，
+    // 攻击者持续输错还能把所有合法用户一起锁在外面。现在先占一次尝试名额再验密码，计数原子、按 IP 隔离。
+    private const int MaxLoginAttempts = 10;
     private static readonly TimeSpan LockoutWindow = TimeSpan.FromMinutes(1);
-    private static int _loginFails;
-    private static DateTime _lockoutUntil = DateTime.MinValue;
+    private static readonly Dictionary<string, (int Count, DateTime Since, DateTime LockedUntil)> LoginAttempts = new();
+
+    /// <summary>占一次密码尝试的名额；该 IP 已被锁或本窗口次数用完返回 false（调用方回 429）。</summary>
+    private static bool TryBeginLoginAttempt(Request req)
+    {
+        var key = req.Remote?.ToString() ?? "?";
+        var now = DateTime.UtcNow;
+        lock (Sync)
+        {
+            if (LoginAttempts.Count > 4096)   // 防海量来源把表撑大：清掉已过期的
+                foreach (var k in LoginAttempts
+                             .Where(kv => now - kv.Value.Since > LockoutWindow && now >= kv.Value.LockedUntil)
+                             .Select(kv => kv.Key).ToList())
+                    LoginAttempts.Remove(k);
+            (int Count, DateTime Since, DateTime LockedUntil) e =
+                LoginAttempts.TryGetValue(key, out var cur) ? cur : (0, now, DateTime.MinValue);
+            if (now < e.LockedUntil)
+                return false;
+            if (now - e.Since > LockoutWindow)
+                e = (0, now, DateTime.MinValue);
+            e.Count++;
+            if (e.Count > MaxLoginAttempts)
+                e.LockedUntil = now + LockoutWindow;
+            LoginAttempts[key] = e;
+            return e.Count <= MaxLoginAttempts;
+        }
+    }
+
+    /// <summary>密码对了：清掉该 IP 的尝试计数。</summary>
+    private static void LoginAttemptSucceeded(Request req)
+    {
+        lock (Sync)
+            LoginAttempts.Remove(req.Remote?.ToString() ?? "?");
+    }
 
     private static void HandleLogin(NetworkStream stream, Request req)
     {
-        lock (Sync)
+        if (_authRequired && !TryBeginLoginAttempt(req))
         {
-            if (DateTime.UtcNow < _lockoutUntil)
-            {
-                WriteJson(stream, 429, new { ok = false, error = "尝试过于频繁，请稍后再试" });
-                return;
-            }
+            WriteJson(stream, 429, new { ok = false, error = "尝试过于频繁，请稍后再试" });
+            return;
         }
         var password = "";
         try
@@ -582,21 +914,14 @@ public static class WebServer
         }
         if (!_authRequired || TokensEqual(Sha256Hex(password), _expectedToken))
         {
-            lock (Sync) { _loginFails = 0; }
-            // 令牌写入 Cookie（HttpOnly，长期有效：登录后不再过期）
+            LoginAttemptSucceeded(req);
+            // 随机会话令牌写入 Cookie（HttpOnly，30 天；退出登录 / 改密码即失效）
+            var session = _authRequired ? IssuePasswordSession() : "";
             WriteJson(stream, 200, new { ok = true },
-                ("Set-Cookie", $"dasd_auth={_expectedToken}; Path=/; Max-Age=315360000; HttpOnly; SameSite=Lax"));
+                ("Set-Cookie", $"dasd_auth={session}; Path=/; Max-Age={PasswordSessionDays * 86400}; HttpOnly; SameSite=Lax"));
         }
         else
         {
-            lock (Sync)
-            {
-                if (++_loginFails >= MaxLoginFails)
-                {
-                    _lockoutUntil = DateTime.UtcNow + LockoutWindow;
-                    _loginFails = 0;
-                }
-            }
             WriteJson(stream, 401, new { ok = false });
         }
     }
@@ -939,8 +1264,9 @@ public static class WebServer
         (rows ?? []).Select(r =>
         {
             var id = r[0] as string ?? "";
-            // 图床接管该封面时直接给出图床直链：浏览器绕开本服务与本机 HDD 取图，
-            // 也省掉下面那次 File.Exists（媒体库在 HDD 上时，逐行 stat 本身就是一次唤醒）
+            // 图床接管该封面时直接给出图床直链：浏览器绕开本服务与本机 HDD 取图。
+            // 不逐行 File.Exists：一次列表几千行，媒体库在 HDD / 网络盘上时每次 stat 都是一次打盘；
+            // 记录里有封面路径就当有图，文件实际缺失时由前端 <img onerror> 回退占位
             var hosted = ImageHostService.CoverUrl(id);
             return new
             {
@@ -949,7 +1275,7 @@ public static class WebServer
                 maker = r[2] as string ?? "",
                 type = r[3] as string ?? "",
                 age = r[4]?.ToString() ?? "",
-                cover = hosted != null || (r[5] != null && File.Exists(r[5] as string)),
+                cover = hosted != null || !string.IsNullOrEmpty(r[5] as string),
                 coverUrl = hosted,
             };
         });
@@ -962,7 +1288,8 @@ public static class WebServer
         var rows = Db.Select(
             "SELECT \"work_id\", \"work_name\", \"maker_name\", \"sell_date\", \"series\", " +
             "\"scenario\", \"illust\", \"voice_actor\", \"age_category\", \"work_type\", " +
-            "\"genre\", \"file_size\", \"intro_s\", \"folder\", \"read_flag\", \"favorite\", \"cover\" " +
+            "\"genre\", \"file_size\", \"intro_s\", \"folder\", \"read_flag\", \"favorite\", \"cover\", " +
+            "\"maker_id\", \"eh_token\" " +   // 拼站上作品页地址要用（fanbox 作家号 / E-Hentai 画廊令牌）
             "FROM \"works\" WHERE \"work_id\" = @w", ("@w", id));
         if (rows is not { Count: > 0 })
         {
@@ -970,6 +1297,13 @@ public static class WebServer
             return;
         }
         var r = rows[0];
+        // 「作品号」字段：展示站上的号、点开跳站上的作品页（同 WPF MediaLibPage.ShowDetail）。
+        // FB/FT/EH/PX + 号 是内部键，展示时去掉前缀；DLsite 作品就是 RJ 号本身
+        var pageId = FanboxService.IsFanboxWorkId(id) || FanboxService.IsFantiaWorkId(id) ? FanboxService.PostIdOf(id)
+            : EhentaiService.IsEhentaiWorkId(id) ? EhentaiService.GidOf(id)
+            : PixivService.IsPixivWorkId(id) ? PixivService.IllustIdOf(id)
+            : id;
+        var pageUrl = MediaLibraryService.WorkPageUrl(id, r[17] as string, r[18] as string);
         // fanbox 投稿 / E-Hentai 画廊的目录里摊着整篇的图（动辄上百张），且没有 description.txt，
         // 进详情一律不翻目录：左侧只挂封面，要看图走「查看作品」
         var isFlat = MediaLibraryService.IsFlatImageWork(id);
@@ -1041,8 +1375,11 @@ public static class WebServer
             intro = r[12] as string ?? "",
             read = r[14] as string == "1",
             favorite = r[15] as string == "1",
-            hasCover = r[16] != null && File.Exists(r[16] as string),
+            // 详情只 stat 这一个文件，可以接受（前端据此决定要不要请求 /api/cover，后者只认本地文件）
+            hasCover = r[16] is string cv && cv.Length > 0 && File.Exists(cv),
             hasFiles = r[13] is string wf && Directory.Exists(wf),
+            pageId,
+            pageUrl,
             tags,
             slider,
             body,
@@ -1108,16 +1445,23 @@ public static class WebServer
     {
         var id = req.Query.GetValueOrDefault("id") ?? "";
         var cover = Db.Scalar("SELECT \"cover\" FROM \"works\" WHERE \"work_id\" = @w", ("@w", id)) as string;
-        ServeImageFile(stream, cover, ThumbParam(req));
+        ServeImageFile(stream, cover, ThumbParam(req), ImageThumb.CoverWidth);
     }
 
-    /// <summary>请求是否要缩略图（thumb=1）：压缩到 128KB 以内再发，避免传原图。</summary>
+    /// <summary>请求是否要缩略图（thumb=1）：缩成小 JPEG 再发（见 ImageThumb），避免传原图。</summary>
     private static bool ThumbParam(Request req) => req.Query.GetValueOrDefault("thumb") == "1";
 
     private static void ApiAsset(NetworkStream stream, Request req)
     {
         var id = req.Query.GetValueOrDefault("id") ?? "";
         var name = req.Query.GetValueOrDefault("name") ?? "";
+        // id 必须是作品号：查不到作品时它会被拼进 images/<id>，绝对路径 / UNC / .. 都能借此读到别处的图片，
+        // UNC 还会让本机向对方发起 SMB 连接、交出 NTLM 哈希
+        if (!AnyWorkIdRe.IsMatch(id))
+        {
+            WriteBytes(stream, 400, "Bad Request", "text/plain", Encoding.ASCII.GetBytes("bad id"));
+            return;
+        }
         // 文件名净化：禁止路径分隔符与上跳，仅允许图片扩展名
         if (name.Length == 0 || name.Contains('/') || name.Contains('\\') || name.Contains("..") ||
             !ImageExts.Contains(Path.GetExtension(name).ToLowerInvariant()))
@@ -1145,7 +1489,9 @@ public static class WebServer
         return Path.Combine(DlsitePage.ImagesDir, id);
     }
 
-    private static void ServeImageFile(NetworkStream stream, string? path, bool thumb = false)
+    /// <param name="thumbWidth">缩略图的目标宽：封面卡 <see cref="ImageThumb.CoverWidth"/>，文件网格等默认 <see cref="ImageThumb.GridWidth"/>。</param>
+    private static void ServeImageFile(NetworkStream stream, string? path, bool thumb = false,
+        int thumbWidth = ImageThumb.GridWidth)
     {
         if (path == null || !File.Exists(path) ||
             !ImageExts.Contains(Path.GetExtension(path).ToLowerInvariant()))
@@ -1153,8 +1499,8 @@ public static class WebServer
             WriteBytes(stream, 404, "Not Found", "text/plain", Encoding.ASCII.GetBytes("not found"));
             return;
         }
-        // 缩略图：压到 128KB 以内的 JPEG 再发（压缩失败则回退原图）
-        if (thumb && ImageThumb.Compress(path) is { } jpg)
+        // 缩略图：按用途缩到目标宽的 JPEG 再发（WIC 解不了等压缩失败时回退原图）
+        if (thumb && ImageThumb.Compress(path, thumbWidth) is { } jpg)
         {
             WriteBytes(stream, 200, "OK", "image/jpeg", jpg, ("Cache-Control", "max-age=86400"));
             return;
@@ -1193,34 +1539,47 @@ public static class WebServer
     private static List<object> BuildFileTree(string dir, string root, bool isRoot)
     {
         var nodes = new List<object>();
-        string[] subDirs = [], files = [];
+        // 一次枚举拿齐名称、属性与大小（FindFirstFile/FindNextFile 本来就带回这些）：
+        // 以前逐个文件 new FileInfo().Length、逐个目录 GetAttributes，HDD / 网络盘上每个都是一次额外打盘
+        var subDirs = new List<DirectoryInfo>();
+        var files = new List<FileInfo>();
         try
         {
-            subDirs = Directory.GetDirectories(dir);
-            files = Directory.GetFiles(dir);
+            foreach (var info in new DirectoryInfo(dir).EnumerateFileSystemInfos())
+            {
+                // 联接点 / 符号链接不进（目录与文件都算）：指回上级会无限递归把进程栈撑爆，指到外面则是作品目录之外的文件
+                if ((info.Attributes & FileAttributes.ReparsePoint) != 0)
+                    continue;
+                if (info is DirectoryInfo d)
+                {
+                    if (!(isRoot && string.Equals(d.Name, DlsitePage.DataSourceDir, StringComparison.OrdinalIgnoreCase)))
+                        subDirs.Add(d);
+                }
+                else if (info is FileInfo f)
+                {
+                    files.Add(f);
+                }
+            }
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
             return nodes;
         }
-        foreach (var sub in subDirs
-                     .Where(d => !(isRoot && string.Equals(Path.GetFileName(d), DlsitePage.DataSourceDir,
-                         StringComparison.OrdinalIgnoreCase)))
-                     .OrderBy(Path.GetFileName, StringComparer.OrdinalIgnoreCase))
+        foreach (var sub in subDirs.OrderBy(d => d.Name, StringComparer.OrdinalIgnoreCase))
             nodes.Add(new
             {
-                name = Path.GetFileName(sub), dir = true, rel = RelPath(root, sub),
-                children = BuildFileTree(sub, root, false),
+                name = sub.Name, dir = true, rel = RelPath(root, sub.FullName),
+                children = BuildFileTree(sub.FullName, root, false),
             });
-        foreach (var f in files.OrderBy(Path.GetFileName, StringComparer.OrdinalIgnoreCase))
+        foreach (var f in files.OrderBy(f => f.Name, StringComparer.OrdinalIgnoreCase))
         {
             long size = 0;
-            try { size = new FileInfo(f).Length; }
+            try { size = f.Length; }   // 枚举时已带回，不再打盘
             catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
             nodes.Add(new
             {
-                name = Path.GetFileName(f), dir = false, rel = RelPath(root, f),
-                ext = Path.GetExtension(f).ToLowerInvariant(), size,
+                name = f.Name, dir = false, rel = RelPath(root, f.FullName),
+                ext = f.Extension.ToLowerInvariant(), size,
             });
         }
         return nodes;
@@ -1228,6 +1587,39 @@ public static class WebServer
 
     private static string RelPath(string root, string path) =>
         Path.GetRelativePath(root, path).Replace('\\', '/');
+
+    /// <summary>串流的「主人」：门户用户 / 密码登录会话 / 无需登录时的来源 IP。同一个主人可以接管自己的串流。</summary>
+    private static string StreamOwner(Request req)
+    {
+        if (SessionUser(req) is { } u)
+            return "sso:" + u.Id;
+        if (GetCookie(req, "dasd_auth") is { Length: > 0 } t)
+            return "pw:" + Sha256Hex(t)[..16];
+        return "ip:" + (req.Remote?.ToString() ?? "?");
+    }
+
+    private static bool IsReparsePoint(string path)
+    {
+        try { return (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0; }
+        catch (Exception) { return true; }   // 读不到属性的一律当可疑，不进
+    }
+
+    /// <summary>
+    /// 从作品根目录到 full 这一路上（含 full 自己）有没有联接点 / 符号链接。
+    /// GetFullPath 的前缀比较只看字面路径，不解析链接：作品目录里一个指向外面的联接点就能绕过它读到别处的文件。
+    /// </summary>
+    private static bool PathCrossesReparsePoint(string root, string full)
+    {
+        var rel = Path.GetRelativePath(root, full);
+        var cur = root;
+        foreach (var part in rel.Split(Path.DirectorySeparatorChar, StringSplitOptions.RemoveEmptyEntries))
+        {
+            cur = Path.Combine(cur, part);
+            if (IsReparsePoint(cur))
+                return true;
+        }
+        return false;
+    }
 
     /// <summary>流式发送作品文件夹内的单个文件，支持 HTTP Range（视频/音频拖动、断点续传）。</summary>
     private static void ApiFile(NetworkStream stream, Request req)
@@ -1244,9 +1636,9 @@ public static class WebServer
         string full;
         try { full = Path.GetFullPath(Path.Combine(root, rel)); }
         catch (Exception) { WriteBytes(stream, 400, "Bad Request", "text/plain", []); return; }
-        // 路径穿越防护：必须落在作品文件夹内
+        // 路径穿越防护：必须落在作品文件夹内，且一路上不经过联接点 / 符号链接
         if (!full.StartsWith(root + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase) ||
-            !File.Exists(full))
+            !File.Exists(full) || PathCrossesReparsePoint(root, full))
         {
             WriteBytes(stream, 404, "Not Found", "text/plain", []);
             return;
@@ -1270,6 +1662,11 @@ public static class WebServer
         if (req.Method != "POST")
         {
             WriteJson(stream, 405, new { ok = false, message = "method not allowed" });
+            return;
+        }
+        if (!AppConfig.WebAllowExe)
+        {
+            WriteJson(stream, 403, new { ok = false, message = ExeDisabledMessage });
             return;
         }
         var id = ReadStringField(req.Body, "id");
@@ -1304,7 +1701,9 @@ public static class WebServer
     private static (string Full, string Root)? ResolveWorkExe(string id, string rel)
     {
         var folder = Db.Scalar("SELECT \"folder\" FROM \"works\" WHERE \"work_id\" = @w", ("@w", id)) as string;
-        if (folder == null || !Directory.Exists(folder))
+        // 作品目录必须是本机路径、且落在某个已登记的媒体库文件夹之下：只防「跳出作品目录」不够，
+        // 作品目录本身被指到别人的网络共享时，里面的 exe 就是任意程序
+        if (folder == null || !IsLocalFolderPath(folder) || !IsUnderMediaLib(folder) || !Directory.Exists(folder))
             return null;
         var root = Path.GetFullPath(folder);
         string full;
@@ -1312,7 +1711,8 @@ public static class WebServer
         catch (Exception) { return null; }
         if (!full.StartsWith(root + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase) ||
             !File.Exists(full) ||
-            !Path.GetExtension(full).Equals(".exe", StringComparison.OrdinalIgnoreCase))
+            !Path.GetExtension(full).Equals(".exe", StringComparison.OrdinalIgnoreCase) ||
+            PathCrossesReparsePoint(root, full))
             return null;
         return (full, root);
     }
@@ -1348,6 +1748,11 @@ public static class WebServer
         }
         var id = req.Query.GetValueOrDefault("id") ?? "";
         var rel = req.Query.GetValueOrDefault("path") ?? "";
+        if (!AppConfig.WebAllowExe)
+        {
+            WriteJson(stream, 403, new { error = ExeDisabledMessage });
+            return;
+        }
         if (ResolveWorkExe(id, rel) is not { Full: var full, Root: var root })
         {
             WriteJson(stream, 404, new { error = "找不到该程序" });
@@ -1358,7 +1763,8 @@ public static class WebServer
         stream.Write(Encoding.ASCII.GetBytes(head));
         Logger.Info($"Web 端远程串流：{id} / {rel}");
         // 串流要跑很久，单独起一条线程，不占线程池
-        await Task.Factory.StartNew(() => GameStream.Run(stream, full, root), TaskCreationOptions.LongRunning);
+        var owner = StreamOwner(req);
+        await Task.Factory.StartNew(() => GameStream.Run(stream, full, root, owner), TaskCreationOptions.LongRunning);
     }
 
     /// <summary>
@@ -1442,6 +1848,7 @@ public static class WebServer
             sb.Append("Content-Length: ").Append(count).Append("\r\n");
             if (partial)
                 sb.Append("Content-Range: bytes ").Append(start).Append('-').Append(end).Append('/').Append(length).Append("\r\n");
+            sb.Append(SecurityHeaders);
             sb.Append("Connection: close\r\n\r\n");
             var head = Encoding.ASCII.GetBytes(sb.ToString());
             stream.Write(head, 0, head.Length);
@@ -1510,7 +1917,7 @@ public static class WebServer
             exTime = t.Length > 19 ? t[..19] : t;
         }
         var workTask = DlsiteApi.GetWorkDataAsync(id);
-        var searchTask = AnimeSharing.SearchWorkAsync(id);
+        var searchTask = AnimeSharing.TrySearchWorkAsync(id);
         try
         {
             await Task.WhenAll(workTask, searchTask);
@@ -1522,7 +1929,9 @@ public static class WebServer
         }
         var work = workTask.Result;
         SearchCache[id] = work;
-        var results = searchTask.Result.Select(r => new
+        // 论坛搜索失败（不是「没搜到」）：照样回作品信息，但带上错误，前端不至于显示成「0 个结果」
+        var searchFailed = searchTask.Result == null;
+        var results = (searchTask.Result ?? []).Select(r => new
         {
             title = r.Title, minor = r.Minor, snippet = TrimSnippet(r.Snippet), url = r.Url, thumb = r.Thumb,
         });
@@ -1532,6 +1941,7 @@ public static class WebServer
             work = new { name = work?.WorkName ?? "", maker = work?.MakerName ?? "", type = work?.WorkType ?? "" },
             existed = exName != null, existedName = exName, existedTime = exTime,
             results,
+            error = searchFailed ? "AS 论坛搜索失败（网络或站点异常），请稍后重试" : null,
         });
     }
 
@@ -1639,7 +2049,13 @@ public static class WebServer
         int count;
         try
         {
-            count = (await AnimeSharing.SearchWorkAsync(id)).Count;
+            // 请求失败与「0 条结果」分开：失败回 -1、不写 7 天无结果缓存
+            count = (await AnimeSharing.TrySearchWorkAsync(id))?.Count ?? -1;
+            if (count < 0)
+            {
+                WriteJson(stream, 200, new { id, count = -1 });
+                return;
+            }
         }
         catch (Exception)
         {
@@ -1666,9 +2082,25 @@ public static class WebServer
         }
         try
         {
-            using var client = Http.CreateClient(TimeSpan.FromSeconds(15));
-            var bytes = await client.GetByteArrayAsync(url);
-            WriteBytes(stream, 200, "OK", ContentType(url), bytes, ("Cache-Control", "max-age=86400"));
+            // 不让 HttpClient 自己跟跳转：预检只查了第一跳，公网地址 302 到 127.0.0.1 / 局域网后台就能把内网内容读回来。
+            // 改成手动跟，每一跳都重新过 IsSafeFetchUrl，最多 4 跳
+            var client = Http.Shared(TimeSpan.FromSeconds(15), followRedirects: false);   // 共用客户端（不 Dispose），见 Http.Shared
+            var current = new Uri(url);
+            for (var hop = 0; ; hop++)
+            {
+                using var resp = await client.GetAsync(current, HttpCompletionOption.ResponseHeadersRead);
+                if ((int)resp.StatusCode is >= 300 and < 400 && resp.Headers.Location is { } loc)
+                {
+                    var next = loc.IsAbsoluteUri ? loc : new Uri(current, loc);
+                    if (hop >= 4 || !IsSafeFetchUrl(next.AbsoluteUri))
+                        throw new HttpRequestException("redirect refused");
+                    current = next;
+                    continue;
+                }
+                resp.EnsureSuccessStatusCode();
+                WriteProxiedImage(stream, await ReadLimitedAsync(resp.Content), "max-age=86400");
+                return;
+            }
         }
         catch (Exception)
         {
@@ -1809,10 +2241,15 @@ public static class WebServer
     /// <summary>
     /// 自动下载的入队本体（Web「自动下载」与 <see cref="DlsiteWatchService"/> 共用）：
     /// 先取齐作品元数据再写 works 行与占位分卷，随后后台串行挑选 AS 论坛的最优源。
+    /// 调用方手上已有 DL API 数据（meta）或论坛搜索结果（posts）时一并传入，入队与后台解析就不再各查一遍。
     /// </summary>
-    internal static async Task StartAutoDownloadAsync(string id, string lib, string folder)
+    internal static async Task StartAutoDownloadAsync(string id, string lib, string folder,
+        DlWork? meta = null, List<AsSearchResult>? posts = null)
     {
-        var meta = await FetchWorkForEnqueueAsync(id);
+        if (meta is { WorkName.Length: > 0 })
+            SearchCache[id] = meta;
+        else
+            meta = await FetchWorkForEnqueueAsync(id);
         // 占位分卷：状态 '5'，url 用每行唯一的占位哨兵（download_list 以 url 为主键，若留空则同时
         // 只能存在一条占位行——用户在某作品仍在搜索连接时再加别的作品会因主键冲突而被静默丢弃）。
         // DownloadEngine 只领取 '0' 行，故占位哨兵不会被误当作直链下载；FileNameOf 会把哨兵显示为空名。
@@ -1825,60 +2262,117 @@ public static class WebServer
         if (folder.Length > 0)
             DownloadEngine.SetWorkTargetPath(id, folder, lib.Length > 0 ? lib : null);
         // 串行排队解析：同一时间只搜索一个作品的下载连接；排队期间占位行('5')已在库，故仍显示在下载列表
-        _ = Task.Run(async () =>
-        {
-            await ResolveGate.WaitAsync();
-            try
-            {
-                if (!PlaceholderAlive(placeholder))
-                    return;   // 排队等待期间用户已删除该作品 → 不再解析
-                await AutoResolveLinksAsync(id, placeholder);
-            }
-            finally
-            {
-                ResolveGate.Release();
-            }
-        });
+        KickAutoResolve(id, placeholder, posts, 0, TimeSpan.Zero);
     }
 
     // 自动下载优先在前 5 个帖子里深挖 rapidgator；超过仍无 rapidgator 有效源才退用 katfile 等其它网盘
     private const int DeepSearchPosts = 5;
 
+    /// <summary>一次自动解析的结局：已定论（入队 / 判无可用连接 / 占位行没了）、论坛出错稍后再试、论坛熔断中。</summary>
+    private enum ResolveOutcome { Done, Retry, Paused }
+
+    /// <summary>
+    /// 论坛出错后的重试间隔（第 n 次重试用第 n 档）。等待期间不占解析闸，其余作品照常解析；
+    /// 用完仍失败就让占位行停在「搜索可用下载连接」('5')，下次启动或「全部重新解析」时再来。
+    /// </summary>
+    private static readonly TimeSpan[] ResolveRetryDelays =
+        [TimeSpan.FromSeconds(30), TimeSpan.FromMinutes(2), TimeSpan.FromMinutes(10), TimeSpan.FromMinutes(30)];
+
+    // 论坛熔断：连续这么多次请求失败（搜索 / 取帖子）就让整条解析队列歇一会儿，免得论坛挂掉时
+    // 每个作品都去撞一遍、还把限流越撞越久
+    private const int ForumBreakerThreshold = 3;
+    private static readonly TimeSpan ForumBreakerPause = TimeSpan.FromMinutes(5);
+    private static readonly object ForumBreakerSync = new();
+    private static int _forumFailures;
+    private static DateTime _forumPausedUntil;
+
+    /// <summary>记一次论坛请求的成败；连续失败到阈值即熔断。</summary>
+    private static void NoteForumResult(bool ok)
+    {
+        lock (ForumBreakerSync)
+        {
+            if (ok)
+            {
+                _forumFailures = 0;
+                return;
+            }
+            if (++_forumFailures < ForumBreakerThreshold)
+                return;
+            _forumFailures = 0;
+            _forumPausedUntil = DateTime.Now + ForumBreakerPause;
+        }
+        Logger.Warning($"AS 论坛连续 {ForumBreakerThreshold} 次请求失败，自动下载解析暂停 {ForumBreakerPause.TotalMinutes:0} 分钟");
+    }
+
+    /// <summary>论坛熔断还剩多久（没熔断为 0）。</summary>
+    private static TimeSpan ForumPauseLeft()
+    {
+        lock (ForumBreakerSync)
+        {
+            var left = _forumPausedUntil - DateTime.Now;
+            return left > TimeSpan.Zero ? left : TimeSpan.Zero;
+        }
+    }
+
     /// <summary>后台逐帖抓取网盘链接并检测有效性，选出下载源：
     /// 每帖内优先用 rapidgator，失效的分卷用其它网盘同名分卷补齐（组合下载）；
     /// 跨帖深度搜索优先 rapidgator，扫满 5 帖仍无 rapidgator 才退用 katfile 等。
-    /// 命中即把占位行替换为真实分卷并启动引擎；全程未命中则把占位行标记为「无可用下载连接」。</summary>
-    private static async Task AutoResolveLinksAsync(string id, string placeholder)
+    /// 命中即把占位行替换为真实分卷并启动引擎；确实没有可用连接才把占位行标记为「无可用下载连接」('6')。
+    /// 论坛请求失败（搜索失败、帖子取不到）不算「没有」：返回 Retry，占位行留在 '5' 稍后再试——
+    /// 判成 '6' 是永久的，一次断网就让作品再也不会被解析。
+    /// knownPosts：调用方已搜过论坛时直接用（不再看 7 天无结果缓存，也不再搜一遍）。</summary>
+    private static async Task<ResolveOutcome> AutoResolveLinksAsync(string id, string placeholder,
+        List<AsSearchResult>? knownPosts)
     {
         try
         {
-            // 7 天内已扫出"无结果"的作品：直接判为无可用连接，跳过 AS 搜索
-            if (AsScanCache.HasFreshEmpty(id))
+            var posts = knownPosts;
+            if (posts == null)
             {
-                Db.Execute("UPDATE \"download_list\" SET \"status\" = '6' WHERE \"UUID\" = @u AND \"status\" = '5'", ("@u", placeholder));
-                return;
+                // 7 天内已扫出"无结果"的作品：直接判为无可用连接，跳过 AS 搜索
+                if (AsScanCache.HasFreshEmpty(id))
+                {
+                    Db.Execute("UPDATE \"download_list\" SET \"status\" = '6' WHERE \"UUID\" = @u AND \"status\" = '5'", ("@u", placeholder));
+                    return ResolveOutcome.Done;
+                }
+                if (ForumPauseLeft() > TimeSpan.Zero)
+                    return ResolveOutcome.Paused;
+                // 搜索请求失败（断网 / 代理抖动 / 论坛 5xx）不能当成「0 条结果」：那会写进 7 天无结果缓存、
+                // 把作品判成「无可用下载连接」
+                posts = await AnimeSharing.TrySearchWorkAsync(id);
+                NoteForumResult(posts != null);
+                if (posts == null)
+                    return ResolveOutcome.Retry;
+                AsScanCache.Store(id, posts.Count);
             }
-            var posts = await AnimeSharing.SearchWorkAsync(id);
-            AsScanCache.Store(id, posts.Count);
 
             PostCombiner.PostAssembly? best = null;            // 最优「完整」组合（rapidgator 覆盖最多者）
             List<string>? bestPartial = null; var bestPartialCount = 0;   // 退路：凑不齐时用有效分卷最多的部分集
             var scanned = 0;
+            var fetchFailed = 0;   // 帖子页取失败（论坛出错，不是帖子里没链接）的个数
 
-            using var client = LinkChecker.MakeClient();
+            // 链接检测用进程共用的客户端（同 LinkChecker.MakeClient 的 20 秒超时），不再每个作品新建一个
+            var client = Http.Shared(TimeSpan.FromSeconds(20));
             foreach (var post in posts)
             {
                 if (!PlaceholderAlive(placeholder))
-                    return;   // 占位行已被用户删除 → 中止
-                List<string> urls;
-                try { (urls, _) = await AnimeSharing.GetWorkDownUrlsAsync(post.Url); }
-                catch (Exception) { continue; }
+                    return ResolveOutcome.Done;   // 占位行已被用户删除 → 中止
+                var fetched = await AnimeSharing.TryGetWorkDownUrlsAsync(post.Url);
+                NoteForumResult(fetched != null);
+                if (fetched is not { } got)
+                {
+                    fetchFailed++;
+                    if (ForumPauseLeft() > TimeSpan.Zero)
+                        break;   // 论坛熔断了：后面的帖子也取不到，别再撞
+                    continue;
+                }
+                var urls = got.Urls;
                 if (urls.Count == 0)
                     continue;
 
                 var asm = await PostCombiner.AssembleAsync(urls, client, () => PlaceholderAlive(placeholder));
                 if (!PlaceholderAlive(placeholder))
-                    return;
+                    return ResolveOutcome.Done;
                 if (asm == null)
                     continue;
                 scanned++;
@@ -1906,13 +2400,16 @@ public static class WebServer
                     break;
             }
             if (!PlaceholderAlive(placeholder))
-                return;
+                return ResolveOutcome.Done;
 
             var chosen = best?.Urls ?? bestPartial;
             if (chosen == null || chosen.Count == 0)
             {
-                Db.Execute("UPDATE \"download_list\" SET \"status\" = '6' WHERE \"UUID\" = @u", ("@u", placeholder));
-                return;
+                // 有帖子取失败而一个源都没选出来：没取到的那几帖可能正有资源，不能下「无可用连接」的定论
+                if (fetchFailed > 0)
+                    return ResolveOutcome.Retry;
+                Db.Execute("UPDATE \"download_list\" SET \"status\" = '6' WHERE \"UUID\" = @u AND \"status\" = '5'", ("@u", placeholder));
+                return ResolveOutcome.Done;
             }
             if (best is { Complete: true } && best.RapidgatorParts < best.TotalParts)
                 Logger.Info($"{id} 自动下载组合源：rapidgator {best.RapidgatorParts}/{best.TotalParts} 分卷有效，其余分卷用其它网盘同名分卷补齐");
@@ -1924,11 +2421,13 @@ public static class WebServer
                     "VALUES (@uuid, @w, @url, '0', '0', '1')",
                     ("@uuid", Guid.NewGuid().ToString()), ("@w", id), ("@url", downUrl));
             DownloadEngine.Start();
+            return ResolveOutcome.Done;
         }
         catch (Exception e)
         {
+            // 意外出错同样不下「无可用连接」的定论：占位行留在 '5'，稍后再试
             Logger.Error($"{id} 自动下载解析失败: {e.Message}");
-            Db.Execute("UPDATE \"download_list\" SET \"status\" = '6' WHERE \"UUID\" = @u AND \"status\" = '5'", ("@u", placeholder));
+            return ResolveOutcome.Retry;
         }
     }
 
@@ -1958,15 +2457,12 @@ public static class WebServer
 
     /// <summary>补齐 works 行的作品名等元数据（仅在为空时写入，避免覆盖已刮削的数据、不触碰目标库/状态）。
     /// 自动下载入队时未经作品搜索，works.work_name 常为空 → 下载页会退显番号，此处按番号拉取 DL API 补上。</summary>
-    private static string DisplayNameOf(string id, Dictionary<string, string> nameMap)
-    {
-        var name = nameMap.GetValueOrDefault(id, "");
-        return name.Length > 0 ? name : SearchCache.GetValueOrDefault(id)?.WorkName ?? "";
-    }
-
     /// <summary>补全作品名（DLsite 作品信息接口）；桌面端下载列表与 Web 共用，同一番号只尝试一次。</summary>
     internal static async Task EnsureWorkMetaAsync(string id)
     {
+        // fanbox / Fantia / E-Hentai / pixiv 作品（FB/FT/EH/PX）的元数据入队时就来自各自的站点，绝不能拿去问 DL API
+        if (MediaLibraryService.IsFlatImageWork(id))
+            return;
         if (!MetaBackfilled.TryAdd(id, 0))
             return;   // 已尝试过则跳过（去重，防轮询重复拉取）
         try
@@ -2020,58 +2516,29 @@ public static class WebServer
         var openSecs = SetOf(req.Query.GetValueOrDefault("secs"));
         var openWorks = SetOf(req.Query.GetValueOrDefault("open"));
         var allGroups = req.Query.GetValueOrDefault("all") == "1";   // 社团页角标要全部作品的聚合状态（不要文件明细）
-        DownloadListActions.ClearFinished();   // 已入库的作品自动移出下载列表（取代「清除已完成」）
-        var rows = Db.Select(
-            "SELECT \"UUID\", \"work_id\", \"url\", \"status\", \"long\", \"error\", \"sub_path\", \"source\" FROM \"download_list\" ORDER BY rowid");
-        var order = new List<string>();
-        var grouped = new Dictionary<string, List<(string Uuid, string Url, string Status, string Long, string? Error, string? SubPath)>>();
-        var sourceOf = new Dictionary<string, string?>();   // 作品 → 下载源（同一作品的文件来源一致，取首行）
-        foreach (var row in rows ?? [])
+        // 整表读取、按作品分组、分区 / 社团计数、作品名补齐都在共享快照里（桌面下载页与各个浏览器共用，
+        // DownloadListSnapshot.DefaultMaxAgeMs 内复用，见该类）；这里只叠加实时进度，且只为展开着的分区拼作品对象
+        var snap = DownloadListSnapshot.Get() ?? DownloadListSnapshot.Empty;
+        var groups = snap.Works.Where(w => allGroups || openSecs.Contains(w.Section)).Select(w =>
         {
-            var workId = row[1] as string ?? "";
-            if (!grouped.TryGetValue(workId, out var list))
-            {
-                grouped[workId] = list = [];
-                order.Add(workId);
-                sourceOf[workId] = row[7] as string;
-            }
-            list.Add((row[0] as string ?? "", row[2] as string ?? "",
-                row[3] as string ?? "", row[4]?.ToString() ?? "", row[5] as string, row[6] as string));
-        }
-        // 下载列表内番号对应的作品名（下载页以作品名代替番号显示；仅查列表内的番号，避免全表扫描）
-        var nameMap = new Dictionary<string, string>();
-        var makerMap = new Dictionary<string, string>();   // 作品 → 社团/作者真名（分组键；无记录的占位番号视为未知社团）
-        var ids = order.Where(w => w.Length > 0).ToList();
-        if (ids.Count > 0)
-        {
-            var pars = ids.Select((v, idx) => ($"@w{idx}", (object?)v)).ToArray();
-            var inClause = string.Join(",", ids.Select((_, idx) => $"@w{idx}"));
-            var nameRows = Db.Select(
-                $"SELECT \"work_id\", \"work_name\", \"maker_name\" FROM \"works\" WHERE \"work_id\" IN ({inClause})", pars);
-            foreach (var nr in nameRows ?? [])
-            {
-                nameMap[nr[0] as string ?? ""] = nr[1] as string ?? "";
-                makerMap[nr[0] as string ?? ""] = nr[2] as string ?? "";
-            }
-            // 仍缺作品名的番号（多为自动下载入队、尚未刮削元数据）后台补齐，下一次轮询即显示作品名
-            foreach (var wid in ids)
-                if (string.IsNullOrEmpty(nameMap.GetValueOrDefault(wid)))
-                    _ = EnsureWorkMetaAsync(wid);
-        }
-        var groups = order.Select(workId =>
-        {
-            var items = grouped[workId];
-            var statuses = items.Select(it => it.Status).ToList();
+            var workId = w.Id;
+            var items = w.Files;
             var (aggText, aggColor) = AggregateStatus(
                 workId, items.Select(it => (it.Status, it.Error)).ToList(),
-                FreeHostDownloader.WaitingUntilAll(items.Where(it => it.Status == "0").Select(it => it.Url)));
+                FreeHostDownloader.WaitingUntilAll(w.WaitingUrls));
             var totalPct = 0;
             double totalSpeed = 0;
-            var children = items.Select(it =>
+            foreach (var it in items)
             {
                 var (pct, speed) = FileProgress(it.Uuid, it.Status, it.Long);
                 totalPct += pct;
                 if (speed is { } s) totalSpeed += s;
+            }
+            // 文件明细只给展开着的作品生成：前端每秒轮询一次，折叠的作品以前也逐个文件解码文件名、
+            // 查免费间隔、拼对象，算完再丢掉——上万个文件的列表每秒就白做上万次
+            var children = !openWorks.Contains(workId) ? [] : items.Select(it =>
+            {
+                var (pct, speed) = FileProgress(it.Uuid, it.Status, it.Long);
                 var (text, color) = StatusMap.TryGetValue(it.Status, out var m)
                     ? m : ($"未知({it.Status})", "#cdd3de");
                 // 解析失败：状态直接显示具体原因的简短标签（如"文件失效"/"流量用尽"），完整说明见 errorReason
@@ -2098,78 +2565,76 @@ public static class WebServer
                 };
             }).ToList();
             var groupPct = DownloadEngine.UnzipProgress.TryGetValue(workId, out var unzip)
-                ? unzip.Pct : (double)totalPct / Math.Max(1, items.Count);
-            var makerKey = makerMap.GetValueOrDefault(workId, "");
+                ? unzip.Pct : (double)totalPct / Math.Max(1, items.Length);
+            var makerKey = w.MakerKey;
             return new
             {
                 // works 里没有行（如「无可用下载连接」的占位作品）时用后台查到的作品名
-                id = workId, name = DisplayNameOf(workId, nameMap),
-                // 一级折叠分区（按下载源，见 DownloadLanes.SectionOf）
-                section = DownloadLanes.SectionOf(sourceOf[workId], items.Select(it => it.Url)),
+                id = workId, name = w.Name.Length > 0 ? w.Name : SearchCache.GetValueOrDefault(workId)?.WorkName ?? "",
+                // 一级折叠分区（按下载源，见 DownloadLanes.SectionOfLanes）
+                section = w.Section,
                 // 二级折叠：社团/作者（分组键为真名，显示用别名；与媒体库社团卡同一规则）
                 makerKey, maker = makerKey.Length == 0 ? "未知社团" : MakerAliasService.Display(makerKey),
                 pct = (int)groupPct, statusText = aggText, color = aggColor,
                 totalSpeed,
                 speed = totalSpeed > 0 ? FormatSpeed(totalSpeed) : "",
-                canReparse = statuses.Contains("2") && workId.Length > 0,
+                canReparse = w.HasFailed && workId.Length > 0,
                 // 有下载中/等待分卷可"停止"；有已暂停分卷可"下载"（继续）；非空番号始终可"删除"
-                canPause = statuses.Any(s => s is "0" or "3") && workId.Length > 0,
-                canResume = statuses.Contains("4") && workId.Length > 0,
+                canPause = w.HasActive && workId.Length > 0,
+                canResume = w.HasPaused && workId.Length > 0,
                 canDelete = workId.Length > 0,
                 // 「跳转作品」：works 里有这一行才有详情可看（论坛源刚入队的占位番号可能还没有）
-                canOpen = nameMap.ContainsKey(workId),
-                files = items.Count,
-                children = openWorks.Contains(workId) ? children : children.Take(0).ToList(),
+                canOpen = w.HasRecord,
+                // 「源站页面」：在新标签页打开作品在源站的页面。works 里还没有行的论坛占位番号按作品号推（DLsite）
+                pageUrl = w.PageUrl,
+                files = items.Length,
+                children,
             };
         }).ToList();
         // 下载源分区的汇总（分区默认折叠，标题行上就要看出这个源正在下几个、等几个、速度多少）
-        var sections = DownloadLanes.All
-            .Select(lane => (lane, works: groups.Where(g => g.section == lane.Key).ToList()))
-            .Where(x => x.works.Count > 0)
-            .Select(x =>
+        // 计数取快照里按作品累加好的，只有速度（实时）与免费间隔（随时间变）每次现算
+        var sections = snap.Sections.Select(s =>
+        {
+            // 二级：社团/作者的汇总（同一分区内按 makerKey 归并，顺序取首次出现的顺序）
+            var makers = s.Makers.Select(m =>
             {
-                var statuses = x.works.SelectMany(g => grouped[g.id]).ToList();
-                var speed = x.works.Sum(g => g.totalSpeed);
-                // 二级：社团/作者的汇总（同一分区内按 makerKey 归并，顺序取首次出现的顺序）
-                var makers = x.works.GroupBy(g => g.makerKey).Select(mg =>
-                {
-                    var mStatuses = mg.SelectMany(g => grouped[g.id]).ToList();
-                    var mSpeed = mg.Sum(g => g.totalSpeed);
-                    return new
-                    {
-                        key = mg.Key, name = mg.First().maker, works = mg.Count(),
-                        downloading = mStatuses.Count(it => it.Status == "3"),
-                        waiting = mStatuses.Count(it => it.Status == "0"),
-                        failed = mStatuses.Count(it => it.Status == "2" && !DownloadEngine.IsSkipped(it.Error)),
-                        done = mStatuses.Count(it => it.Status == "1"),
-                        files = mStatuses.Count,
-                        speed = mSpeed > 0 ? FormatSpeed(mSpeed) : "",
-                    };
-                }).ToList();
+                var mSpeed = DownloadListSnapshot.SpeedOf(m.ActiveUuids);
                 return new
                 {
-                    key = x.lane.Key, label = x.lane.Label, works = x.works.Count,
-                    downloading = statuses.Count(it => it.Status == "3"),
-                    waiting = statuses.Count(it => it.Status == "0"),
-                    // 等待的分卷全在等网盘免费间隔时，写出最早几点轮到（否则为空）
-                    freeWait = FreeHostDownloader.WaitingUntilAll(
-                        statuses.Where(it => it.Status == "0").Select(it => it.Url)) is { } fw ? fw.ToString("HH:mm") : "",
-                    failed = statuses.Count(it => it.Status == "2" && !DownloadEngine.IsSkipped(it.Error)),
-                    done = statuses.Count(it => it.Status == "1"),
-                    files = statuses.Count,
-                    speed = speed > 0 ? FormatSpeed(speed) : "",
-                    makers,
+                    key = m.Key, name = m.Key.Length == 0 ? "未知社团" : MakerAliasService.Display(m.Key),
+                    works = m.Works.Count,
+                    downloading = m.Counts.Downloading,
+                    waiting = m.Counts.Waiting,
+                    failed = m.Counts.Failed,
+                    done = m.Counts.Done,
+                    files = m.Counts.Files,
+                    speed = mSpeed > 0 ? FormatSpeed(mSpeed) : "",
                 };
-            });
-        // 工具栏按钮的可用性：与桌面端同源（DownloadListActions.FlagsOf），避免两端灰显规则漂移
-        var flags = DownloadListActions.FlagsOf(
-            grouped.Values.SelectMany(v => v).Select(it => (it.Status, it.Error)));
+            }).ToList();
+            var speed = DownloadListSnapshot.SpeedOf(s.ActiveUuids);
+            return new
+            {
+                key = s.Key, label = s.Label, works = s.Works.Count,
+                downloading = s.Counts.Downloading,
+                waiting = s.Counts.Waiting,
+                // 等待的分卷全在等网盘免费间隔时，写出最早几点轮到（否则为空）
+                freeWait = FreeHostDownloader.WaitingUntilAll(s.WaitingUrls) is { } fw ? fw.ToString("HH:mm") : "",
+                failed = s.Counts.Failed,
+                done = s.Counts.Done,
+                files = s.Counts.Files,
+                speed = speed > 0 ? FormatSpeed(speed) : "",
+                makers,
+            };
+        }).ToList();
+        // 工具栏按钮的可用性：与桌面端同源（快照里经 DownloadListActions.FlagsOf 算好），避免两端灰显规则漂移
+        var flags = snap.Flags;
         WriteJson(stream, 200, new
         {
             engine = new { running = DownloadEngine.IsRunning, stopRequested = DownloadEngine.StopRequested },
             actions = new
             {
                 canClearNoLink = flags.HasNoLink,
+                canClearInvalid = flags.HasInvalid,
                 canClearAll = flags.HasRows,
                 canReparseAll = flags.CanReparse,
             },
@@ -2255,9 +2720,8 @@ public static class WebServer
     {
         try
         {
-            JsonElement? value;
-            using (var client = new DebridLinkClient())
-                value = await client.DownloadLimitsAsync();
+            // 进程内缓存 15 秒，与桌面下载页共用（每个浏览器 15 秒轮询一次，不再各撞一次 debrid-link）
+            var value = await DebridUsageCache.GetAsync();
             double? current = null;
             double resetSeconds = 0;
             var hostUsage = new List<object>();
@@ -2309,7 +2773,7 @@ public static class WebServer
     private static void ApiEngine(NetworkStream stream, Request req)
     {
         var action = ReadStringField(req.Body, "action");
-        if (action == "start") DownloadEngine.Start();
+        if (action == "start") DownloadEngine.StartByUser();
         else if (action == "stop") DownloadEngine.Stop();
         WriteJson(stream, 200, new { running = DownloadEngine.IsRunning, stopRequested = DownloadEngine.StopRequested });
     }
@@ -2321,7 +2785,7 @@ public static class WebServer
         {
             Db.Execute("UPDATE \"download_list\" SET \"status\" = '0', \"error\" = NULL WHERE \"work_id\" = @w AND \"status\" = '2'",
                 ("@w", id));
-            DownloadEngine.Start();
+            DownloadEngine.StartByUser();
         }
         WriteJson(stream, 200, new { ok = true });
     }
@@ -2337,20 +2801,94 @@ public static class WebServer
     /// 把「无可用下载连接」占位行重新交给后台自动解析（串行排队，解析前再确认占位行还在）。
     /// 解析流水线（AS 搜索 + 组合下载）在本类里，故由 <see cref="DownloadListActions.ReparseAll"/> 经此入口共用。
     /// </summary>
-    internal static void KickAutoResolve(string workId, string placeholderUuid) =>
+    internal static void KickAutoResolve(string workId, string placeholderUuid)
+    {
+        // 正在等论坛重试的行：用户点了「全部重新解析」就不必再等，立刻排队（熔断中仍会先等熔断结束）
+        if (RetryWaits.TryGetValue(placeholderUuid, out var wait))
+        {
+            try { wait.Cancel(); }
+            catch (ObjectDisposedException) { }
+            return;
+        }
+        KickAutoResolve(workId, placeholderUuid, null, 0, TimeSpan.Zero);
+    }
+
+    /// <summary>
+    /// 排队解析一行占位。delay / 熔断的等待都在解析闸外面等：论坛挂掉时一个作品的重试不再把整条队列堵上
+    /// 好几分钟。论坛出错（Retry）按 <see cref="ResolveRetryDelays"/> 退避重排，熔断中（Paused）等熔断结束再排、不计次数；
+    /// 等待期间该行仍记在 QueuedPlaceholders 里，「全部重新解析」/ 启动恢复不会把它重复排进来。
+    /// </summary>
+    private static void KickAutoResolve(string workId, string placeholderUuid, List<AsSearchResult>? posts,
+        int attempt, TimeSpan delay)
+    {
+        if (!QueuedPlaceholders.TryAdd(placeholderUuid, 0))
+            return;   // 已在排队 / 正在解析，不重复排
         _ = Task.Run(async () =>
         {
-            await ResolveGate.WaitAsync();
+            var outcome = ResolveOutcome.Done;
             try
             {
-                if (PlaceholderAlive(placeholderUuid))
-                    await AutoResolveLinksAsync(workId, placeholderUuid);
+                var pause = delay > ForumPauseLeft() ? delay : ForumPauseLeft();
+                if (pause > TimeSpan.Zero)
+                {
+                    using var cts = new CancellationTokenSource();
+                    RetryWaits[placeholderUuid] = cts;
+                    try { await Task.Delay(pause, cts.Token); }
+                    catch (OperationCanceledException) { }
+                    finally { RetryWaits.TryRemove(placeholderUuid, out _); }
+                }
+                await ResolveGate.WaitAsync();
+                try
+                {
+                    // 排队等待期间用户已删除该作品 → 不再解析
+                    if (PlaceholderAlive(placeholderUuid))
+                        outcome = await AutoResolveLinksAsync(workId, placeholderUuid, posts);
+                }
+                finally
+                {
+                    ResolveGate.Release();
+                }
+            }
+            catch (Exception e)
+            {
+                Logger.Error(e, $"{workId} 自动下载解析排队");
             }
             finally
             {
-                ResolveGate.Release();
+                QueuedPlaceholders.TryRemove(placeholderUuid, out _);
+            }
+
+            switch (outcome)
+            {
+                case ResolveOutcome.Paused:
+                    KickAutoResolve(workId, placeholderUuid, posts, attempt, ForumPauseLeft());
+                    break;
+                case ResolveOutcome.Retry when attempt < ResolveRetryDelays.Length:
+                    KickAutoResolve(workId, placeholderUuid, null, attempt + 1, ResolveRetryDelays[attempt]);
+                    break;
+                case ResolveOutcome.Retry:
+                    Logger.Warning($"{workId} AS 论坛多次请求失败，保留待解析，下次启动或「全部重新解析」时重试");
+                    break;
             }
         });
+    }
+
+    /// <summary>排队中 / 解析中 / 等待重试中的占位行（UUID），防同一行被排两次。</summary>
+    private static readonly ConcurrentDictionary<string, byte> QueuedPlaceholders = new();
+
+    /// <summary>正在等论坛重试的占位行 → 取消它就提前结束等待（「全部重新解析」用）。</summary>
+    private static readonly ConcurrentDictionary<string, CancellationTokenSource> RetryWaits = new();
+
+    /// <summary>
+    /// 把所有还停在「搜索可用下载连接」('5') 的占位行重新排进解析队列。解析队列只在内存里，
+    /// 退出程序时没轮到的行重启后就永远卡在 '5'（「全部重新解析」也不管 '5'），故启动时与「全部重新解析」时各调一次。
+    /// </summary>
+    internal static void ResumePendingAutoResolve()
+    {
+        foreach (var r in Db.Select("SELECT \"UUID\", \"work_id\" FROM \"download_list\" WHERE \"status\" = '5'") ?? [])
+            if (r[0] is string uuid && uuid.Length > 0 && r[1] is string work && work.Length > 0)
+                KickAutoResolve(work, uuid);
+    }
 
     /// <summary>手动组合下载：对指定帖子按 rapidgator 优先、跨网盘同名分卷补齐失效者组合出完整分卷集并入队。
     /// 组不齐完整档案（某分卷在所有网盘均失效）则不入队，回传缺口信息由前端提示。</summary>
@@ -2553,6 +3091,13 @@ public static class WebServer
             WriteJson(stream, 400, new { ok = false, message = "参数缺失" });
             return;
         }
+        // 只能移到该媒体库已登记的文件夹里，不能借「移动作品」把作品目录搬去任意位置 / 网络共享
+        if (!AppConfig.ReadMediaLibs().Any(l => l.Name == lib &&
+                l.Folders.Any(f => string.Equals(f, folder, StringComparison.OrdinalIgnoreCase))))
+        {
+            WriteJson(stream, 400, new { ok = false, message = "目标文件夹不属于该媒体库" });
+            return;
+        }
         var (ok, message) = await MediaLibraryService.MoveWorkToLibraryAsync(id, lib, folder);
         WriteJson(stream, 200, new { ok, message });
     }
@@ -2703,33 +3248,23 @@ public static class WebServer
     /// </summary>
     private static void ApiDebridKeyReveal(NetworkStream stream, Request req)
     {
-        lock (Sync)
-        {
-            if (DateTime.UtcNow < _lockoutUntil)
-            {
-                WriteJson(stream, 429, new { ok = false, error = "尝试过于频繁，请稍后再试" });
-                return;
-            }
-        }
         if (!_authRequired)
         {
             WriteJson(stream, 200, new { ok = false, error = "未设置访问密码，无法在网页查看，请在桌面端查看" });
             return;
         }
+        // 与登录共用同一份按 IP 的尝试名额
+        if (!TryBeginLoginAttempt(req))
+        {
+            WriteJson(stream, 429, new { ok = false, error = "尝试过于频繁，请稍后再试" });
+            return;
+        }
         if (!TokensEqual(Sha256Hex(ReadStringField(req.Body, "password")), _expectedToken))
         {
-            lock (Sync)
-            {
-                if (++_loginFails >= MaxLoginFails)
-                {
-                    _lockoutUntil = DateTime.UtcNow + LockoutWindow;
-                    _loginFails = 0;
-                }
-            }
             WriteJson(stream, 200, new { ok = false, error = "密码错误" });
             return;
         }
-        lock (Sync) { _loginFails = 0; }
+        LoginAttemptSucceeded(req);
         WriteJson(stream, 200, new { ok = true, key = AppConfig.DebridApiKey });
     }
 
@@ -2843,6 +3378,11 @@ public static class WebServer
             WriteJson(stream, 400, new { error = "路径不能为空" });
             return;
         }
+        if (!IsLocalFolderPath(folderRaw))
+        {
+            WriteJson(stream, 400, new { error = "只能添加本机上的绝对路径（不支持网络路径，网络盘请在桌面端添加）" });
+            return;
+        }
         string folder;
         try { folder = Path.GetFullPath(folderRaw); }
         catch (Exception) { WriteJson(stream, 400, new { error = "路径格式错误" }); return; }
@@ -2893,6 +3433,11 @@ public static class WebServer
         var name = ReadStringField(req.Body, "name").Trim();
         var folder = ReadStringField(req.Body, "folder");
         var to = ReadStringField(req.Body, "to");
+        if (!IsLocalFolderPath(to))
+        {
+            WriteJson(stream, 400, new { error = "只能改成本机上的绝对路径（不支持网络路径，网络盘请在桌面端修改）" });
+            return;
+        }
         string? err;
         lock (LibSync)
             err = MediaLibraryService.ChangeLibraryFolder(name, folder, to);
@@ -2944,13 +3489,13 @@ public static class WebServer
     /// </summary>
     private static async Task ApiImageHostTestAsync(NetworkStream stream, Request req)
     {
-        var baseUrl = ReadStringField(req.Body, "baseUrl");
+        // 地址与 Token 一律用已存的值（Web 端不能改这两项）：以前地址可由请求体指定、Token 留空时回退已存值，
+        // 等于把已存的 Token 当 Bearer 头发给请求里写的任意地址，还能拿 error 回显探测内网
         var project = ReadStringField(req.Body, "project");
-        var token = ReadStringField(req.Body, "token");
         var (ok, info, error) = await ImageHostClient.PingAsync(
-            baseUrl.Length > 0 ? baseUrl : AppConfig.ImageHostBaseUrl,
+            AppConfig.ImageHostBaseUrl,
             project.Length > 0 ? project : AppConfig.ImageHostProject,
-            token.Length > 0 ? token : AppConfig.ImageHostToken);
+            AppConfig.ImageHostToken);
         WriteJson(stream, 200, new { ok, error, name = info?.Name ?? "", count = info?.ImageCount ?? 0 });
     }
 
@@ -3171,11 +3716,9 @@ public static class WebServer
         try
         {
             // 官方站的预览图同样只对有权限的账号开放：带上来源账号（site=cc:用户号）
-            var (bytes, type) = await FanboxSource.GetImageAsync(url, FanboxAccount(req));
-            // 站点的头像/横幅不带扩展名且常返回 application/octet-stream，按图片交付浏览器才会渲染
-            if (!type.StartsWith("image/", StringComparison.OrdinalIgnoreCase))
-                type = ContentType(url);
-            WriteBytes(stream, 200, "OK", type, bytes, ("Cache-Control", "max-age=86400"));
+            var (bytes, _) = await FanboxSource.GetImageAsync(url, FanboxAccount(req));
+            // 站点的头像/横幅不带扩展名且常返回 application/octet-stream：类型一律按文件头定
+            WriteProxiedImage(stream, bytes, "max-age=86400");
         }
         catch (Exception)
         {
@@ -3443,20 +3986,22 @@ public static class WebServer
     private static void ApiDlsiteWatches(NetworkStream stream)
     {
         var (busy, status) = DlsiteWatchService.State();
+        var dlWatches = DlsiteWatchService.All();
+        var dlPending = DlsiteWatchService.PendingCounts();   // 一条 GROUP BY 取全部，不逐张查
         WriteJson(stream, 200, new
         {
             enabled = AppConfig.DlsiteWatchEnabled,
             interval = AppConfig.DlsiteWatchInterval,
             busy,
             status,
-            summary = DlsiteWatchService.IdleSummary(),
-            watches = DlsiteWatchService.All().Select(w => new
+            summary = DlsiteWatchService.IdleSummary(dlWatches),
+            watches = dlWatches.Select(w => new
             {
                 id = w.MakerId, name = w.Display, kind = w.Kind, url = w.IsUrl ? w.MakerId : "",
                 interval = w.IntervalMin, enabled = w.Enabled,
                 lastCheck = w.LastCheck, lastResult = w.LastResult,
                 downloaded = w.Downloaded, lib = w.TargetLib,
-                pending = DlsiteWatchService.PendingCount(w.MakerId),
+                pending = dlPending.GetValueOrDefault(w.MakerId),
                 next = DlsiteWatchService.NextCheckText(w),
                 // ci-en 公开 CDN，浏览器直接取；列表页监控没有社团头像
                 icon = w.IsUrl ? "" : DlsiteMakerIcon.IconUrl(w.MakerId),
@@ -3556,9 +4101,11 @@ public static class WebServer
         }
 
         var result = await EhentaiApi.SearchAsync(keyword, next);
+        var ehStates = EhentaiService.GalleryStates(result.Items.Select(g => g.Gid));
         WriteJson(stream, 200, new
         {
-            items = result.Items.Select(EhGalleryJson),
+            // 整页的下载状态一次查完（逐条查是每页 25 次查询）
+            items = result.Items.Select(g => EhGalleryJson(g, ehStates)),
             next = result.Next,
             error = result.Error,
         });
@@ -3663,21 +4210,13 @@ public static class WebServer
 
         try
         {
-            using var client = Http.CreateClient(TimeSpan.FromSeconds(60));
+            var client = Http.Shared(TimeSpan.FromSeconds(60));   // 共用客户端（不 Dispose）；cookie 由 ApplyHeaders 逐请求带
             using var request = new HttpRequestMessage(HttpMethod.Get, link.Url);
             EhentaiApi.ApplyHeaders(request);
             using var resp = await client.SendAsync(request);
             resp.EnsureSuccessStatusCode();
-            var bytes = await resp.Content.ReadAsByteArrayAsync();
-            var type = resp.Content.Headers.ContentType?.MediaType ?? "";
-            // 站点会把「需要登录」当正常页面回（HTTP 200 + 登录页 HTML），别把它当图片送给浏览器
-            if (!type.StartsWith("image/", StringComparison.OrdinalIgnoreCase))
-            {
-                WriteBytes(stream, 502, "Bad Gateway", "text/plain",
-                    Encoding.UTF8.GetBytes("not an image"));
-                return;
-            }
-            WriteBytes(stream, 200, "OK", type, bytes, ("Cache-Control", "max-age=3600"));
+            // 站点会把「需要登录」当正常页面回（HTTP 200 + 登录页 HTML）：按文件头认，不是图片回 502
+            WriteProxiedImage(stream, await ReadLimitedAsync(resp.Content), "max-age=3600");
         }
         catch (Exception)
         {
@@ -3740,16 +4279,12 @@ public static class WebServer
         }
         try
         {
-            using var client = Http.CreateClient(TimeSpan.FromSeconds(20));
+            var client = Http.Shared(TimeSpan.FromSeconds(20));   // 共用客户端（不 Dispose），逐请求的头写在 request 上
             using var request = new HttpRequestMessage(HttpMethod.Get, url);
             EhentaiApi.ApplyHeaders(request);
             using var resp = await client.SendAsync(request);
             resp.EnsureSuccessStatusCode();
-            var bytes = await resp.Content.ReadAsByteArrayAsync();
-            var type = resp.Content.Headers.ContentType?.MediaType ?? "";
-            if (!type.StartsWith("image/", StringComparison.OrdinalIgnoreCase))
-                type = ContentType(url);
-            WriteBytes(stream, 200, "OK", type, bytes, ("Cache-Control", "max-age=86400"));
+            WriteProxiedImage(stream, await ReadLimitedAsync(resp.Content), "max-age=86400");
         }
         catch (Exception)
         {
@@ -3758,7 +4293,7 @@ public static class WebServer
     }
 
     /// <summary>画廊元数据转成前端要的字段（两处搜索/详情共用，保证卡片与详情同源）。</summary>
-    private static object EhGalleryJson(EhGallery g) => new
+    private static object EhGalleryJson(EhGallery g, Dictionary<string, string>? states = null) => new
     {
         gid = g.Gid,
         token = g.Token,
@@ -3773,7 +4308,7 @@ public static class WebServer
         maker = EhentaiService.MakerNameOf(g),
         tags = g.Tags,
         cover = g.Thumb,
-        state = EhentaiService.GalleryStates([g.Gid]).GetValueOrDefault(g.Gid.ToString(), ""),
+        state = (states ?? EhentaiService.GalleryStates([g.Gid])).GetValueOrDefault(g.Gid.ToString(), ""),
     };
 
     /// <summary>从查询串里取 gid/token 并校验；不合法返回 null。</summary>
@@ -3827,9 +4362,11 @@ public static class WebServer
 
         // 留空 = 我的收藏，作者主页链接 = 该作者的作品（详情页点作者即填这个），其余按关键字/标签搜（PixivApi.QueryAsync）
         var result = await PixivApi.QueryAsync(keyword, page);
+        // 整页的下载状态一次查完（逐条查是每页 48～60 次查询）
+        var pxStates = PixivService.ArtworkStates(result.Items.Select(a => a.Id));
         WriteJson(stream, 200, new
         {
-            items = result.Items.Select(PixivArtworkJson),
+            items = result.Items.Select(a => PixivArtworkJson(a, pxStates)),
             total = result.Total,
             page = result.Page,
             hasMore = result.HasMore,
@@ -3917,17 +4454,13 @@ public static class WebServer
         }
         try
         {
-            using var client = Http.CreateClient(TimeSpan.FromSeconds(20));
+            var client = Http.Shared(TimeSpan.FromSeconds(20));   // 共用客户端（不 Dispose），逐请求的头写在 request 上
             using var request = new HttpRequestMessage(HttpMethod.Get, url);
             SiteAccounts.Use(AccountService.Pixiv, "");   // 取图只认 Referer，不必把登录 cookie 交给图床
             PixivApi.ApplyHeaders(request);
             using var resp = await client.SendAsync(request);
             resp.EnsureSuccessStatusCode();
-            var bytes = await resp.Content.ReadAsByteArrayAsync();
-            var type = resp.Content.Headers.ContentType?.MediaType ?? "";
-            if (!type.StartsWith("image/", StringComparison.OrdinalIgnoreCase))
-                type = ContentType(url);
-            WriteBytes(stream, 200, "OK", type, bytes, ("Cache-Control", "max-age=86400"));
+            WriteProxiedImage(stream, await ReadLimitedAsync(resp.Content), "max-age=86400");
         }
         catch (Exception)
         {
@@ -3936,7 +4469,7 @@ public static class WebServer
     }
 
     /// <summary>作品元数据转成前端要的字段（搜索/详情共用，保证卡片与详情同源）。</summary>
-    private static object PixivArtworkJson(PixivArtwork a) => new
+    private static object PixivArtworkJson(PixivArtwork a, Dictionary<string, string>? states = null) => new
     {
         id = a.Id,
         title = a.Title,
@@ -3954,7 +4487,7 @@ public static class WebServer
         views = a.ViewCount,
         description = a.Description,
         tags = a.Tags,
-        state = PixivService.ArtworkStates([a.Id]).GetValueOrDefault(a.Id, ""),
+        state = (states ?? PixivService.ArtworkStates([a.Id])).GetValueOrDefault(a.Id, ""),
     };
 
     /// <summary>画廊令牌固定是 10 位十六进制；用作 URL 参数前先校验。</summary>
@@ -4103,6 +4636,7 @@ public static class WebServer
         sb.Append("HTTP/1.1 ").Append(status).Append(' ').Append(statusText).Append("\r\n");
         sb.Append("Content-Type: ").Append(contentType).Append("\r\n");
         sb.Append("Content-Length: ").Append(body.Length).Append("\r\n");
+        sb.Append(SecurityHeaders);
         sb.Append("Connection: close\r\n");
         foreach (var (key, value) in extra)
             sb.Append(key).Append(": ").Append(value).Append("\r\n");
@@ -4112,6 +4646,63 @@ public static class WebServer
         if (body.Length > 0)
             stream.Write(body, 0, body.Length);
         stream.Flush();
+    }
+
+    /// <summary>
+    /// 每个响应都带的安全头：nosniff 让浏览器严格按 Content-Type 处理（代理来的图片不会被当成脚本/HTML 执行），
+    /// frame-ancestors 'self' 禁止被别的网站用 iframe 嵌进去做点击劫持（经门户代理时 self 即门户，照常可用）。
+    /// </summary>
+    private const string SecurityHeaders =
+        "X-Content-Type-Options: nosniff\r\nContent-Security-Policy: frame-ancestors 'self'\r\n";
+
+    /// <summary>代理图片的大小上限：防一张「图」把内存撑爆。</summary>
+    private const int MaxProxyImageBytes = 30 * 1024 * 1024;
+
+    /// <summary>
+    /// 按文件头认图片格式（只认 jpeg/png/gif/webp/avif/bmp），认不出回 null。
+    /// 代理接口一律按内容定 Content-Type，不照抄上游：上游回 image/svg+xml 或 text/html 时，
+    /// 在本服务的源上打开就能执行脚本，而脚本能调运行程序 / 删作品这些接口。
+    /// </summary>
+    private static string? SniffImageType(byte[] b)
+    {
+        if (b.Length >= 3 && b[0] == 0xFF && b[1] == 0xD8 && b[2] == 0xFF) return "image/jpeg";
+        if (b.Length >= 8 && b[0] == 0x89 && b[1] == 0x50 && b[2] == 0x4E && b[3] == 0x47) return "image/png";
+        if (b.Length >= 6 && b[0] == 'G' && b[1] == 'I' && b[2] == 'F' && b[3] == '8') return "image/gif";
+        if (b.Length >= 12 && b[0] == 'R' && b[1] == 'I' && b[2] == 'F' && b[3] == 'F' &&
+            b[8] == 'W' && b[9] == 'E' && b[10] == 'B' && b[11] == 'P') return "image/webp";
+        if (b.Length >= 12 && b[4] == 'f' && b[5] == 't' && b[6] == 'y' && b[7] == 'p' &&
+            b[8] == 'a' && b[9] == 'v' && b[10] == 'i') return "image/avif";
+        if (b.Length >= 2 && b[0] == 'B' && b[1] == 'M') return "image/bmp";
+        return null;
+    }
+
+    /// <summary>读上游响应体，超过上限即中止（抛 InvalidDataException）。</summary>
+    private static async Task<byte[]> ReadLimitedAsync(HttpContent content, int max = MaxProxyImageBytes)
+    {
+        if (content.Headers.ContentLength is > 0 and var len && len > max)
+            throw new InvalidDataException("response too large");
+        await using var src = await content.ReadAsStreamAsync();
+        using var ms = new MemoryStream();
+        var buf = new byte[81920];
+        int n;
+        while ((n = await src.ReadAsync(buf)) > 0)
+        {
+            if (ms.Length + n > max)
+                throw new InvalidDataException("response too large");
+            ms.Write(buf, 0, n);
+        }
+        return ms.ToArray();
+    }
+
+    /// <summary>把代理来的图片交给浏览器：类型按文件头定，不是图片就回 502。</summary>
+    private static void WriteProxiedImage(NetworkStream stream, byte[] bytes, string cache)
+    {
+        if (SniffImageType(bytes) is not { } type)
+        {
+            WriteBytes(stream, 502, "Bad Gateway", "text/plain", Encoding.UTF8.GetBytes("not an image"));
+            return;
+        }
+        WriteBytes(stream, 200, "OK", type, bytes, ("Cache-Control", cache));
     }
 
     private static string StatusText(int status) => status switch

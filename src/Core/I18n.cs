@@ -354,6 +354,13 @@ public static class I18n
         ["清除已完成"] = new() { ["zh_TW"] = "清除已完成", ["ja"] = "完了分を消去", ["en"] = "Clear completed" },
         ["清空列表"] = new() { ["zh_TW"] = "清空列表", ["ja"] = "リストをクリア", ["en"] = "Clear all" },
         ["清除无可用连接"] = new() { ["zh_TW"] = "清除無可用連結", ["ja"] = "利用可能なリンクなしを消去", ["en"] = "Clear no-link" },
+        ["清除无效链接"] = new() { ["zh_TW"] = "清除無效連結", ["ja"] = "無効なリンクを消去", ["en"] = "Clear invalid links" },
+        ["把含有失效链接（文件失效、网盘不支持、需会员等）的作品从下载列表移除？已下载的部分文件会一并删除；已入库的作品不受影响。"] = new()
+        {
+            ["zh_TW"] = "把含有失效連結（檔案失效、網盤不支援、需會員等）的作品從下載列表移除？已下載的部分檔案會一併刪除；已入庫的作品不受影響。",
+            ["ja"] = "無効なリンク（ファイル消失・非対応ホスト・プレミアム限定など）を含む作品をダウンロード一覧から削除しますか？ダウンロード済みの一部ファイルも削除されます。ライブラリ登録済みの作品には影響しません。",
+            ["en"] = "Remove works containing invalid links (file gone, unsupported host, premium only, etc.) from the download list? Partially downloaded files will be deleted; works already in the library are not affected.",
+        },
         ["全部重新解析"] = new() { ["zh_TW"] = "全部重新解析", ["ja"] = "すべて再解析", ["en"] = "Re-resolve all" },
         ["等待下载"] = new() { ["zh_TW"] = "等待下載", ["ja"] = "待機中", ["en"] = "Waiting" },
         ["下载中"] = new() { ["zh_TW"] = "下載中", ["ja"] = "ダウンロード中", ["en"] = "Downloading" },
@@ -549,6 +556,7 @@ public static class I18n
         ["作品详情"] = new() { ["zh_TW"] = "作品詳情", ["ja"] = "作品詳細", ["en"] = "Details" },
         ["作品文件"] = new() { ["zh_TW"] = "作品檔案", ["ja"] = "作品ファイル", ["en"] = "Files" },
         ["跳转作品"] = new() { ["zh_TW"] = "跳轉作品", ["ja"] = "作品へ移動", ["en"] = "Open work" },
+        ["源站页面"] = new() { ["zh_TW"] = "源站頁面", ["ja"] = "元サイトのページ", ["en"] = "Source page" },
         ["删除作品"] = new() { ["zh_TW"] = "刪除作品", ["ja"] = "作品を削除", ["en"] = "Delete work" },
         ["解压密码库"] = new()
         {

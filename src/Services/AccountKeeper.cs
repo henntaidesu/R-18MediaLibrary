@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
@@ -17,18 +18,32 @@ namespace R18MediaLibrary.Services;
 /// 旧版手填迁来的账号没有浏览器资料，同样只能重新登录。
 ///
 /// 每个账号最近一次维护的结果（<see cref="StatusOf"/>）显示在账号访问页的账号行上。
+///
+/// 检测是三态的（<see cref="AccountService.CheckStateAsync"/>）：连不上站点（断网、代理抖动）不算失效——
+/// 只记「检测失败（网络）」，不碰浏览器资料，约 <see cref="NetworkRetry"/> 后单独重查这个账号；
+/// 否则一次断网就会白开一回后台浏览器、再把账号记成「需要重新登录」挂上 6 小时。
+/// 人正开着登录窗口时（<see cref="LoginBrowser.IsOpen"/>）这一轮没轮到的账号推迟 <see cref="BusyRetry"/> 再查，而不是整轮作废。
 /// </summary>
 public static class AccountKeeper
 {
     private static readonly TimeSpan FirstDelay = TimeSpan.FromMinutes(1);
     public static readonly TimeSpan Interval = TimeSpan.FromHours(6);
+    /// <summary>连不上站点的账号多久后单独重查。</summary>
+    private static readonly TimeSpan NetworkRetry = TimeSpan.FromMinutes(20);
+    /// <summary>登录窗口开着 / 上一轮还没跑完时，没轮到的账号多久后再查。</summary>
+    private static readonly TimeSpan BusyRetry = TimeSpan.FromMinutes(3);
 
-    public sealed record KeepStatus(DateTime At, bool Ok, string Message);
+    /// <summary>Retry：这次没得出结论（连不上站点），已安排稍后单独重查。</summary>
+    public sealed record KeepStatus(DateTime At, bool Ok, string Message, bool Retry = false);
 
     private static readonly object Sync = new();
     private static readonly Dictionary<string, KeepStatus> Status = [];
     private static Timer? _timer;
     private static int _running;
+    // 补查：等着单独重查的账号（键同 Key）与一次性定时器；到点时只查这些账号
+    private static readonly HashSet<string> RetryKeys = [];
+    private static Timer? _retryTimer;
+    private static DateTime _retryAt = DateTime.MaxValue;
 
     private static string Key(string site, string userId) => site + ":" + userId;
 
@@ -39,6 +54,45 @@ public static class AccountKeeper
     {
         _timer?.Dispose();
         _timer = null;
+        lock (Sync)
+        {
+            _retryTimer?.Dispose();
+            _retryTimer = null;
+            _retryAt = DateTime.MaxValue;
+            RetryKeys.Clear();
+        }
+    }
+
+    /// <summary>安排若干账号在 after 之后补查一次（与已安排的合并，取更早的时刻）。</summary>
+    private static void ScheduleRetry(IEnumerable<string> keys, TimeSpan after)
+    {
+        lock (Sync)
+        {
+            if (_timer == null)
+                return;   // 已停止（退出程序）
+            RetryKeys.UnionWith(keys);
+            if (RetryKeys.Count == 0)
+                return;
+            var at = DateTime.Now + after;
+            if (_retryTimer != null && _retryAt <= at)
+                return;
+            _retryAt = at;
+            _retryTimer ??= new Timer(_ => _ = RunRetryAsync(), null, Timeout.Infinite, Timeout.Infinite);
+            _retryTimer.Change(after, Timeout.InfiniteTimeSpan);
+        }
+    }
+
+    /// <summary>补查到点：把攒下的账号取出来，只查它们。</summary>
+    private static Task RunRetryAsync()
+    {
+        HashSet<string> keys;
+        lock (Sync)
+        {
+            keys = [.. RetryKeys];
+            RetryKeys.Clear();
+            _retryAt = DateTime.MaxValue;
+        }
+        return keys.Count == 0 ? Task.CompletedTask : RunAsync(keys);
     }
 
     /// <summary>某账号最近一次自动维护的结果；还没维护过返回 null。</summary>
@@ -55,18 +109,36 @@ public static class AccountKeeper
             Status.Remove(Key(site, userId));
     }
 
-    /// <summary>维护一轮（所有账号串行）；上一轮还没跑完就直接返回。</summary>
-    public static async Task RunAsync()
+    /// <summary>
+    /// 维护一轮（账号串行）。only 为 null 时查全部账号，否则只查这些（补查）。
+    /// 上一轮还没跑完时不丢：要查的账号推迟 <see cref="BusyRetry"/> 再来。
+    /// </summary>
+    public static Task RunAsync() => RunAsync(null);
+
+    private static async Task RunAsync(HashSet<string>? only)
     {
+        var accounts = SiteAccounts.All()
+            .Where(a => only == null || only.Contains(Key(a.Site, a.UserId)))
+            .ToList();
         if (Interlocked.Exchange(ref _running, 1) == 1)
+        {
+            ScheduleRetry(accounts.Select(a => Key(a.Site, a.UserId)), BusyRetry);
             return;
+        }
         try
         {
-            foreach (var account in SiteAccounts.All())
+            for (var i = 0; i < accounts.Count; i++)
             {
-                // 人正在登录窗口里登录时不插手：那边随时会写入同一站点的账号
+                var account = accounts[i];
+                // 人正在登录窗口里登录时不插手：那边随时会写入同一站点的账号。没轮到的稍后再查，不整轮作废
                 if (LoginBrowser.IsOpen)
+                {
+                    ScheduleRetry(accounts.Skip(i).Select(a => Key(a.Site, a.UserId)), BusyRetry);
                     break;
+                }
+                if (SiteAccounts.Find(account.Site, account.UserId) is not { } current)
+                    continue;   // 这期间被退出登录了
+                account = current;
                 KeepStatus result;
                 try
                 {
@@ -76,6 +148,8 @@ public static class AccountKeeper
                 {
                     result = new KeepStatus(DateTime.Now, false, "维护出错：" + e.Message);
                 }
+                if (result.Retry)
+                    ScheduleRetry([Key(account.Site, account.UserId)], NetworkRetry);
                 if (SiteAccounts.Find(account.Site, account.UserId) == null)
                     continue;   // 维护期间被退出登录了
                 lock (Sync)
@@ -96,9 +170,13 @@ public static class AccountKeeper
     private static async Task<KeepStatus> MaintainAsync(SiteAccount account)
     {
         var (site, uid) = (account.Site, account.UserId);
-        var (ok, message) = await AccountService.CheckAsync(site, uid);
-        if (ok)
+        var (state, message) = await AccountService.CheckStateAsync(site, uid);
+        if (state == LoginCheck.Valid)
             return new KeepStatus(DateTime.Now, true, "登录有效");
+        // 连不上站点：判断不了 cookie 是否失效，浏览器资料也不碰（站点都连不上，开浏览器也续不了）
+        if (state == LoginCheck.Unreachable)
+            return new KeepStatus(DateTime.Now, false,
+                $"{message}，{NetworkRetry.TotalMinutes:0} 分钟后重试", Retry: true);
         if (account.Profile.Length == 0 || Application.Current is not { } app)
             return new KeepStatus(DateTime.Now, false, $"登录已失效（{message}），需要重新登录");
 
@@ -108,12 +186,18 @@ public static class AccountKeeper
             return new KeepStatus(DateTime.Now, false, $"登录已失效（{message}），浏览器里的登录也已过期，需要重新登录");
         if (harvest.Cookie != account.Cookie)
         {
-            SiteAccounts.Save(account with { Cookie = harvest.Cookie });
+            // 账号在这期间被退出登录 / 换资料重新登录了：不写回（以前用 upsert，会把退出的账号插回来）
+            if (!SiteAccounts.UpdateCookieIfUnchanged(site, uid, account.Profile, harvest.Cookie))
+                return new KeepStatus(DateTime.Now, false, "账号在维护期间已变更，本轮跳过");
             AccountService.InvalidateClients(site);
         }
-        (ok, message) = await AccountService.CheckAsync(site, uid);
-        return ok
-            ? new KeepStatus(DateTime.Now, true, "已从登录浏览器续上 cookie")
-            : new KeepStatus(DateTime.Now, false, $"从登录浏览器取到的 cookie 也无效（{message}），需要重新登录");
+        (state, message) = await AccountService.CheckStateAsync(site, uid);
+        return state switch
+        {
+            LoginCheck.Valid => new KeepStatus(DateTime.Now, true, "已从登录浏览器续上 cookie"),
+            LoginCheck.Unreachable => new KeepStatus(DateTime.Now, false,
+                $"已从登录浏览器取回 cookie，但{message}，{NetworkRetry.TotalMinutes:0} 分钟后重试", Retry: true),
+            _ => new KeepStatus(DateTime.Now, false, $"从登录浏览器取到的 cookie 也无效（{message}），需要重新登录"),
+        };
     }
 }

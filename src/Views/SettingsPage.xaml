@@ -309,6 +309,16 @@
                                    MinWidth="0" Margin="24,0,10,0" />
                         <TextBox x:Name="WebPasswordBox" Width="160" LostFocus="WebPasswordBox_LostFocus" />
                     </StackPanel>
+                    <!-- 网页端运行作品里的程序（本机运行 / 远程串流）：等于把「在这台电脑上执行程序」交给能登录 Web 端的人，
+                         默认关闭，只能在桌面端打开 -->
+                    <StackPanel Orientation="Horizontal" Margin="0,5">
+                        <TextBlock x:Name="WebAllowExeLabel" Text="网页运行程序" Style="{StaticResource FieldLabel}" />
+                        <ComboBox x:Name="WebAllowExeCombo" Width="120"
+                                  SelectionChanged="WebAllowExeCombo_SelectionChanged" />
+                        <TextBlock x:Name="WebAllowExeHint" Margin="24,0,0,0" VerticalAlignment="Center"
+                                   Foreground="{StaticResource CaptionBrush}" TextWrapping="Wrap"
+                                   Text="允许网页端在这台电脑上启动作品里的 exe（本机运行 / 远程串流），请务必同时设置访问密码" />
+                    </StackPanel>
                     <TextBlock x:Name="WebStatusLabel" Margin="0,6,0,0"
                                Foreground="{StaticResource CaptionBrush}" TextWrapping="Wrap" />
                 </StackPanel>

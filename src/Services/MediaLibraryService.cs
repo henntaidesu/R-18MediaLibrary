@@ -82,11 +82,22 @@ public static class MediaLibraryService
             return null;
         if (libs.Any(l => l.Folders.Any(f => string.Equals(f, newFolder, StringComparison.OrdinalIgnoreCase))))
             return "该文件夹已在某个媒体库中";
-        lib.Folders[idx] = newFolder;
-        AppConfig.WriteMediaLibs(libs);
 
         static string Prefix(string p) => p.EndsWith('\\') || p.EndsWith('/') ? p : p + "\\";
         var (oldP, newP) = (Prefix(oldFolder), Prefix(newFolder));
+
+        // 这里只改记录、不搬文件：选错目录会让全库的封面与作品文件一起失效。
+        // 抽查原路径下的作品目录在新路径下还在不在，一个都不在就拒绝（多半是选错了，或文件还没搬过去）
+        var sample = (Db.Select(
+                "SELECT \"folder\" FROM \"works\" WHERE lower(substr(\"folder\", 1, length(@op))) = lower(@op) LIMIT 50",
+                ("@op", oldP)) ?? [])
+            .Select(r => r[0] as string ?? "").Where(f => f.Length > oldP.Length).ToList();
+        if (sample.Count > 0 && !sample.Any(f => Directory.Exists(newP + f[oldP.Length..])))
+            return $"新文件夹里找不到原来的作品目录（抽查 {sample.Count} 个，一个都不在）。" +
+                   "修改路径只改记录、不搬文件：请先把作品文件夹移到新位置，再改路径";
+
+        lib.Folders[idx] = newFolder;
+        AppConfig.WriteMediaLibs(libs);
         foreach (var (table, col) in new[] { ("works", "folder"), ("works", "cover"), ("works", "target"), ("fanbox_watch", "target_folder"), ("pixiv_watch", "target_folder") })
         {
             Db.Execute($"UPDATE \"{table}\" SET \"{col}\" = @n WHERE lower(\"{col}\") = lower(@o)",
@@ -141,11 +152,19 @@ public static class MediaLibraryService
         IEnumerable<string> rjList, string state,
         string? library = null, Dictionary<string, string>? folders = null)
     {
-        var rows = Db.Select("SELECT \"work_id\", \"cover\" FROM \"works\"");
+        var rows = Db.Select("SELECT \"work_id\", \"cover\", \"state\", \"library\", \"folder\" FROM \"works\"");
         var existing = new Dictionary<string, string?>();
+        // 现有的 (state, library, folder)：没变化的作品不再 UPDATE（每次全量扫描以前都把整库逐行写一遍）
+        var current = new Dictionary<string, (string? State, string? Library, string? Folder)>();
         if (rows != null)
             foreach (var row in rows)
-                existing[row[0] as string ?? ""] = row[1] as string;
+            {
+                var id = row[0] as string ?? "";
+                existing[id] = row[1] as string;
+                current[id] = (row[2] as string, row[3] as string, row[4] as string);
+            }
+        // 所有写入攒起来最后一个事务提交：几千个作品逐行自动提交就是几千次落盘
+        var writes = new List<(string Sql, (string Name, object? Value)[] Args)>();
         var now = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.ffffff");
         folders ??= new Dictionary<string, string>();
         var added = 0;
@@ -167,6 +186,10 @@ public static class MediaLibraryService
             }
             if (existing.ContainsKey(rj))
             {
+                var cur = current[rj];
+                if (cur.State == state && (library == null || cur.Library == library) &&
+                    (folder == null || cur.Folder == folder) && cover == null)
+                    continue;
                 var sets = new List<string> { "\"state\" = @state" };
                 var args = new List<(string, object?)> { ("@state", state), ("@rj", rj) };
                 if (library != null)
@@ -184,20 +207,47 @@ public static class MediaLibraryService
                     sets.Add("\"cover\" = @cover");
                     args.Add(("@cover", cover));
                 }
-                Db.Execute($"UPDATE \"works\" SET {string.Join(", ", sets)} WHERE \"work_id\" = @rj",
-                    args.ToArray());
+                writes.Add(($"UPDATE \"works\" SET {string.Join(", ", sets)} WHERE \"work_id\" = @rj",
+                    args.ToArray()));
             }
             else
             {
-                Db.Execute(
+                writes.Add((
                     "INSERT INTO \"works\" (\"work_id\", \"state\", \"library\", \"folder\", \"down_time\") " +
                     "VALUES (@rj, @state, @lib, @folder, @now)",
-                    ("@rj", rj), ("@state", state), ("@lib", (object?)library),
-                    ("@folder", (object?)folder), ("@now", now));
+                    [("@rj", rj), ("@state", state), ("@lib", library),
+                     ("@folder", folder), ("@now", now)]));
+                existing[rj] = null;   // 同一批里重复出现的作品号走 UPDATE，不再插第二行
+                current[rj] = (state, library, folder);
                 added++;
             }
         }
+        if (writes.Count > 0 && !Db.ExecuteAll(writes))
+            return 0;   // 整批回滚了，一个都没加进去
         return added;
+    }
+
+    /// <summary>
+    /// 作品在源站上的页面地址（详情页「作品号」链接、下载列表「源站页面」按钮共用）。
+    /// fanbox 作品指向 pawchive 的投稿页（要作家号 makerId）；E-Hentai 画廊要 gid + token（ehToken）；
+    /// 其余按作品号前缀：PX → pixiv、FT → Fantia，RJ / BJ / VJ 等 → DLsite。
+    /// </summary>
+    public static string WorkPageUrl(string workId, string? makerId, string? ehToken)
+    {
+        if (FanboxService.IsFanboxWorkId(workId))
+            // 没有作家号时走站点的 /fanbox/post/{id}，它会 302 到带作家号的投稿页
+            return string.IsNullOrEmpty(makerId)
+                ? $"https://{AppConfig.PawchiveHost}/{PawchiveApi.FanboxService}/post/{FanboxService.PostIdOf(workId)}"
+                : $"https://{AppConfig.PawchiveHost}/{PawchiveApi.FanboxService}/user/{makerId}/post/{FanboxService.PostIdOf(workId)}";
+        if (EhentaiService.IsEhentaiWorkId(workId))
+            // 画廊地址要 gid + token，缺 token 拼不出可用地址，回空串（按钮不显示）
+            return string.IsNullOrEmpty(ehToken) || !long.TryParse(EhentaiService.GidOf(workId), out var gid)
+                ? "" : EhentaiApi.GalleryUrl(gid, ehToken);
+        if (PixivService.IsPixivWorkId(workId))
+            return PixivApi.ArtworkUrl(PixivService.IllustIdOf(workId));
+        if (FanboxService.IsFantiaWorkId(workId))
+            return FantiaApi.PostPageUrl(FanboxService.PostIdOf(workId));
+        return $"https://www.dlsite.com/maniax/work/=/product_id/{workId}.html";
     }
 
     /// <summary>导入一个媒体库文件夹：读取一级文件夹的 RJ 号入库并标记为已品悦，返回 (新增数, 总数)。</summary>
@@ -249,12 +299,23 @@ public static class MediaLibraryService
                 full.StartsWith(r + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase));
             if (!underScannedRoot)
                 continue;
-            Db.Execute("DELETE FROM \"work_genres\" WHERE \"work_id\" = @rj", ("@rj", rj));
-            Db.Execute("DELETE FROM \"works\" WHERE \"work_id\" = @rj", ("@rj", rj));
             removed.Add(rj);
         }
-        if (removed.Count > 0)
-            Logger.Info($"媒体库 {libName} 剔除已缺失作品 {removed.Count} 个: {string.Join(", ", removed)}");
+        if (removed.Count == 0)
+            return removed;
+        // 一个事务整批删：逐条 Execute 每条都是一次提交，缺失作品多时很慢；失败整批回滚，不留半删的状态
+        var stmts = new List<(string, (string, object?)[])>(removed.Count * 2);
+        foreach (var rj in removed)
+        {
+            stmts.Add(("DELETE FROM \"work_genres\" WHERE \"work_id\" = @rj", [("@rj", rj)]));
+            stmts.Add(("DELETE FROM \"works\" WHERE \"work_id\" = @rj", [("@rj", rj)]));
+        }
+        if (!Db.ExecuteAll(stmts))
+        {
+            Logger.Error($"媒体库 {libName} 剔除已缺失作品失败（已回滚）");
+            return [];
+        }
+        Logger.Info($"媒体库 {libName} 剔除已缺失作品 {removed.Count} 个: {string.Join(", ", removed)}");
         return removed;
     }
 
@@ -278,12 +339,27 @@ public static class MediaLibraryService
             return (false, $"目标媒体库已存在同名文件夹: {dest}");
         try
         {
-            Directory.CreateDirectory(targetFolder);
-            Directory.Move(src, dest);
+            // 媒体库常分在不同的盘上，Directory.Move 跨盘直接抛异常；走共用的「同盘 Move、跨盘复制后删源」。
+            // 跨盘复制可能要几分钟，放到后台线程，别卡住调用方（WPF 的 UI 线程 / Web 请求线程）
+            await Task.Run(() =>
+            {
+                Directory.CreateDirectory(targetFolder);
+                FileOps.MoveDirectory(src, dest);
+            });
         }
         catch (Exception e)
         {
             Logger.Error(e, "移动作品到媒体库");
+            // 跨盘复制到一半失败：源目录还完整（只有复制成功后才删源），dest 是本次新建的残缺副本
+            // （上面已确认移动前 dest 不存在），删掉它，否则下次重试会被「已存在同名文件夹」挡住
+            if (Directory.Exists(src) && Directory.Exists(dest))
+            {
+                try { Directory.Delete(dest, true); }
+                catch (Exception ce) when (ce is IOException or UnauthorizedAccessException)
+                {
+                    Logger.Warning($"{workId} 清理未复制完的目标目录失败: {ce.Message.Trim()} {dest}");
+                }
+            }
             return (false, e.Message);
         }
 
@@ -324,22 +400,32 @@ public static class MediaLibraryService
         if (rows is not { Count: > 0 })
             return (false, "作品记录不存在");
         var folder = rows[0][0] as string;
+        var hasFolder = !string.IsNullOrEmpty(folder) && Directory.Exists(folder);
+
+        // 先核对目录再动任何东西：以前先清了下载列表（未入库作品连 works 行都删了）才判目录，
+        // 判不过时提示「未执行删除」，记录其实已经没了
+        if (hasFolder && !IsDeletableWorkFolder(workId, folder!))
+        {
+            Logger.Error($"{workId} 删除作品：{folder} 不像该作品的目录，已中止");
+            return (false, $"作品文件夹异常，未执行删除: {folder}");
+        }
 
         // 先让下载线程停手（边删边写会把文件锁住），顺带清掉下载列表与下载缓存目录
         DownloadEngine.DeleteWork(workId);
 
         // 作品文件夹：删不掉就整个中止，works 行保留着让用户重试——
         // 只删库不删盘会留下一堆孤儿目录，下次扫描媒体库又被原样导回来
-        if (!string.IsNullOrEmpty(folder) && Directory.Exists(folder))
+        if (hasFolder && Directory.Exists(folder))
         {
-            if (!IsDeletableWorkFolder(workId, folder))
-            {
-                Logger.Error($"{workId} 删除作品：{folder} 不像该作品的目录，已中止");
-                return (false, $"作品文件夹异常，未执行删除: {folder}");
-            }
             try
             {
-                Directory.Delete(folder, true);
+                // 先整体改名再删：有文件被占用（正在播放、被资源管理器打开）时改名直接失败，什么都没删；
+                // 直接递归删除则会删到一半才撞上被占用的文件，留下半个作品
+                var doomed = folder!.TrimEnd('\\', '/') + ".deleting";
+                if (Directory.Exists(doomed))
+                    Directory.Delete(doomed, true);
+                Directory.Move(folder, doomed);
+                Directory.Delete(doomed, true);
                 Logger.Info($"{workId} 已删除作品文件夹: {folder}");
             }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException)
@@ -548,13 +634,16 @@ public static class MediaLibraryService
                     DlsitePage.RemoveWorkDataSource(rj, workFolder);
                 var cover = await DlsitePage.DownloadWorkImagesAsync(rj, imageUrls, workFolder);
                 DlsitePage.SaveWorkDescription(rj, bodyText, workFolder);
+                // 标签的删旧 + 逐条插入 + 字段 UPDATE 合成一个事务（Db.ExecuteAll）：
+                // 逐条 Execute 每条都是一次提交，一个作品几十个标签就是几十次落盘
+                var stmts = new List<(string, (string, object?)[])>();
                 if (data.Genres.Count > 0)
                 {
-                    Db.Execute("DELETE FROM \"work_genres\" WHERE \"work_id\" = @rj", ("@rj", rj));
+                    stmts.Add(("DELETE FROM \"work_genres\" WHERE \"work_id\" = @rj", [("@rj", rj)]));
                     foreach (var genre in data.Genres)
-                        Db.Execute(
+                        stmts.Add((
                             "INSERT OR IGNORE INTO \"work_genres\" (\"work_id\", \"genre\") VALUES (@rj, @g)",
-                            ("@rj", rj), ("@g", genre));
+                            [("@rj", rj), ("@g", genre)]));
                 }
                 var sets = new List<string>();
                 var updateArgs = new List<(string, object?)> { ("@rj", rj) };
@@ -573,8 +662,9 @@ public static class MediaLibraryService
                     updateArgs.Add(("@cover", cover));
                 }
                 sets.Add("\"meta_scanned\" = '1'");
-                Db.Execute($"UPDATE \"works\" SET {string.Join(", ", sets)} WHERE \"work_id\" = @rj",
-                    updateArgs.ToArray());
+                stmts.Add(($"UPDATE \"works\" SET {string.Join(", ", sets)} WHERE \"work_id\" = @rj",
+                    updateArgs.ToArray()));
+                Db.ExecuteAll(stmts);
                 filled++;
             }
             else

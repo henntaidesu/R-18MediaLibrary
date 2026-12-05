@@ -237,8 +237,14 @@ public class MediaLibSettingDialog
     private void RemoveFolder(string libName, string folder)
     {
         var lib = FindLib(libName);
-        if (lib == null || !lib.Folders.Remove(folder))
+        if (lib == null || !lib.Folders.Contains(folder))
             return;
+        if (!InAppDialog.Confirm(_owner,
+                I18n.Format(I18n.Tr("从媒体库移除文件夹？\n{folder}\n\n只是不再把它算进这个媒体库，盘上的文件不会删除。"),
+                    ("folder", folder)),
+                I18n.Tr("移除"), danger: true))
+            return;
+        lib.Folders.Remove(folder);
         SaveLibs();
     }
 
@@ -250,7 +256,7 @@ public class MediaLibSettingDialog
         if (!InAppDialog.Confirm(_owner,
                 I18n.Format(I18n.Tr("确定删除媒体库\"{name}\"吗？\n不会删除本地文件，已导入的作品记录保留。"),
                     ("name", libName)),
-                I18n.Tr("删除媒体库")))
+                I18n.Tr("删除媒体库"), danger: true))
             return;
         _libs.Remove(lib);
         _pending.RemoveAll(p => p.Lib == libName);

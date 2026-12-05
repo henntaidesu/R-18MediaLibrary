@@ -48,16 +48,34 @@ public class DownloadFileItem : ObservableBase
     private Visibility _errorVisibility = Visibility.Collapsed;
     public Visibility ErrorVisibility { get => _errorVisibility; set => Set(ref _errorVisibility, value); }
 
+    /// <summary>行外边距：左边 = 目录层级 × 16（树摊平成列表后靠它显示层级）。</summary>
+    private Thickness _indent = new(0, 3, 0, 3);
+    public Thickness Indent { get => _indent; set => Set(ref _indent, value); }
+
     public string CopyUrlText => I18n.Tr("复制链接");
 }
 
-/// <summary>下载页目录树的文件夹节点（子项可为文件夹或文件，递归展示作品内目录层级）。</summary>
+/// <summary>
+/// 下载页目录树的文件夹节点。树摊平成一条虚拟化列表显示（<see cref="DownloadGroupItem.Reflatten"/>），
+/// 子节点不绑定到界面，只在展开时由所属作品卡排进列表。
+/// </summary>
 public class DownloadFolderItem : ObservableBase
 {
     public string Name { get; init; } = "";
 
+    /// <summary>作品内完整子目录路径：目录树重建时按它找回展开状态。</summary>
+    public string Path { get; init; } = "";
+
+    /// <summary>所属作品卡（展开/收起时让它重排列表）。</summary>
+    internal DownloadGroupItem? Owner { get; init; }
+
     /// <summary>子节点：DownloadFolderItem（子目录）或 DownloadFileItem（文件）混合。</summary>
-    public ObservableCollection<object> Children { get; } = [];
+    internal List<object> Entries { get; } = [];
+
+    public Thickness Indent { get; init; } = new(0, 3, 0, 0);
+
+    private int _itemCount;
+    public int ItemCount { get => _itemCount; set => Set(ref _itemCount, value); }
 
     private bool _isExpanded = true;   // 默认展开，便于直接看到文件
     public bool IsExpanded
@@ -66,11 +84,12 @@ public class DownloadFolderItem : ObservableBase
         set
         {
             if (Set(ref _isExpanded, value))
-                Raise(nameof(ChildrenVisibility));
+                Owner?.Reflatten();
         }
     }
 
-    public Visibility ChildrenVisibility => IsExpanded ? Visibility.Visible : Visibility.Collapsed;
+    /// <summary>建树时恢复展开状态（对象还没进列表，不触发重排）。</summary>
+    internal void InitExpanded(bool value) => _isExpanded = value;
 }
 
 /// <summary>
@@ -214,14 +233,99 @@ public class DownloadGroupItem : ObservableBase
     public string DisplayName { get => _displayName; set => Set(ref _displayName, value); }
     private string _displayName = "";
 
-    /// <summary>全部分卷文件（扁平，按 UUID 就地更新进度/状态）。</summary>
-    public ObservableCollection<DownloadFileItem> Children { get; } = [];
+    // 文件明细只在作品卡展开时才有（收起即清空，见 DownloadPage.ApplyFiles / ClearFiles）：
+    // 折叠着的作品不再每秒为每个分卷建对象、更新进度
 
-    /// <summary>展示用目录树根节点（文件夹/文件混合），仅在文件集合结构变化时重建。</summary>
+    /// <summary>全部分卷文件（按下载列表顺序；对象按 UUID 复用，进度/状态就地更新）。</summary>
+    internal List<DownloadFileItem> Files { get; } = [];
+    internal Dictionary<string, DownloadFileItem> FileByUuid { get; set; } = new();
+
+    /// <summary>目录树的根层节点（文件夹/文件混合），仅在文件集合结构变化时重建。</summary>
+    private readonly List<object> _roots = [];
+
+    /// <summary>展示用：目录树按展开状态摊平后的行（文件夹行 + 文件行），绑定到卡内的虚拟化列表。</summary>
     public ObservableCollection<object> Nodes { get; } = [];
 
-    /// <summary>上次构建目录树时的结构签名（相对路径序列），用于判断是否需要重建。</summary>
-    public string? TreeSignature { get; set; }
+    /// <summary>上次构建目录树时的结构签名（文件数 + 相对路径/UUID 序列的哈希），用于判断是否需要重建。</summary>
+    internal (int Count, int Hash)? TreeSignature { get; set; }
+
+    /// <summary>按钮列宽（各行统一，同 Web 的 dacts-w），由 DownloadPage 量出来写入。</summary>
+    private GridLength _actsWidth = new(200);
+    public GridLength ActsWidth { get => _actsWidth; set => Set(ref _actsWidth, value); }
+
+    /// <summary>按各分卷的相对路径（含子目录）把扁平文件列表重建为文件夹/文件目录树，文件夹展开状态按路径保留。</summary>
+    internal void RebuildTree()
+    {
+        var wasOpen = new Dictionary<string, bool>(StringComparer.Ordinal);
+        CollectFolders(_roots, wasOpen);
+        _roots.Clear();
+        // 按完整子目录路径缓存文件夹节点；空路径表示根
+        var folderByPath = new Dictionary<string, DownloadFolderItem>(StringComparer.Ordinal);
+        foreach (var file in Files)
+        {
+            var parts = file.RelPath.Split('/', StringSplitOptions.RemoveEmptyEntries);
+            var parent = _roots;
+            var accum = "";
+            for (var i = 0; i < parts.Length - 1; i++)   // 末段为文件名，前面均为目录
+            {
+                accum = accum.Length == 0 ? parts[i] : accum + "/" + parts[i];
+                if (!folderByPath.TryGetValue(accum, out var folder))
+                {
+                    folder = new DownloadFolderItem
+                    {
+                        Name = parts[i], Path = accum, Owner = this, Indent = new Thickness(i * 16, 3, 0, 0),
+                    };
+                    folder.InitExpanded(wasOpen.GetValueOrDefault(accum, true));
+                    folderByPath[accum] = folder;
+                    parent.Add(folder);
+                }
+                parent = folder.Entries;
+            }
+            file.Indent = new Thickness(Math.Max(0, parts.Length - 1) * 16, 3, 0, 3);
+            parent.Add(file);
+        }
+        foreach (var folder in folderByPath.Values)
+            folder.ItemCount = folder.Entries.Count;
+        Reflatten();
+    }
+
+    private static void CollectFolders(List<object> entries, Dictionary<string, bool> into)
+    {
+        foreach (var e in entries)
+            if (e is DownloadFolderItem f)
+            {
+                into[f.Path] = f.IsExpanded;
+                CollectFolders(f.Entries, into);
+            }
+    }
+
+    /// <summary>按文件夹展开状态把目录树摊平进 <see cref="Nodes"/>（只增删变化的行，不整表重置）。</summary>
+    internal void Reflatten()
+    {
+        var wanted = new List<object>();
+        Walk(_roots, wanted);
+        DownloadPage.SyncList(Nodes, wanted);
+
+        static void Walk(List<object> entries, List<object> into)
+        {
+            foreach (var e in entries)
+            {
+                into.Add(e);
+                if (e is DownloadFolderItem { IsExpanded: true } f)
+                    Walk(f.Entries, into);
+            }
+        }
+    }
+
+    /// <summary>作品卡收起 / 移出列表：丢掉文件明细，下次展开再按当前数据建。</summary>
+    internal void ClearFiles()
+    {
+        Files.Clear();
+        FileByUuid = new();
+        _roots.Clear();
+        Nodes.Clear();
+        TreeSignature = null;
+    }
 
     private bool _isExpanded;
     public bool IsExpanded
@@ -272,6 +376,16 @@ public class DownloadGroupItem : ObservableBase
     public Visibility OpenVisibility { get => _openVisibility; set => Set(ref _openVisibility, value); }
 
     public string OpenText => I18n.Tr("跳转作品");
+    public string PageText => I18n.Tr("源站页面");
+
+    /// <summary>作品在源站的页面（DLsite / pawchive / E-Hentai / pixiv / Fantia），空则不显示按钮。</summary>
+    public string PageUrl
+    {
+        get => _pageUrl;
+        set { if (Set(ref _pageUrl, value)) Raise(nameof(PageVisibility)); }
+    }
+    private string _pageUrl = "";
+    public Visibility PageVisibility => _pageUrl.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
     public string ReparseText => I18n.Tr("重新解析");
     public string ResearchText => I18n.Tr("重新搜索");
     public string DownloadText => I18n.Tr("下载");
@@ -303,13 +417,19 @@ public partial class DownloadPage : UserControl
         ["6"] = ("无可用下载连接", "#f87171"),
     };
 
-    private readonly List<DownloadGroupItem> _groups = [];
-    // 下载源分区（键 = 车道键）；折叠状态挂在分区对象上，刷新时保留
-    private readonly Dictionary<string, DownloadSectionItem> _sections = new();
-    // 二级社团/作者（键 = 分区 + 社团，展开状态挂在对象上）；_makerOrder 为本轮各分区内的显示顺序（首次出现）
-    private readonly Dictionary<string, DownloadMakerItem> _makers = new();
-    private List<DownloadMakerItem> _makerOrder = [];
-    // 实际绑定到列表的摊平序列：分区标题，展开的分区后面跟着它的社团标题，社团展开后再跟作品卡（见 SyncItems）
+    // 界面对象只为「看得见」的行建：分区标题全建；社团行只建展开分区下的；作品卡只建展开社团下的，
+    // 作品卡的文件明细只在作品展开时建。展开状态记在下面三个集合里（对象被丢掉再建时据此恢复）
+    private readonly Dictionary<string, DownloadSectionItem> _sections = new();   // 键 = 车道键
+    private readonly Dictionary<string, DownloadMakerItem> _makers = new();       // 键 = 分区 + "\n" + 社团真名
+    private readonly Dictionary<string, DownloadGroupItem> _groups = new();       // 键 = 作品号
+    private readonly HashSet<string> _openSections = [];
+    private readonly HashSet<string> _openMakers = [];
+    private readonly HashSet<string> _openWorks = [];
+    // 展开状态的版本号：后台算到一半用户点了展开/收起，回到 UI 线程时按新状态重算一遍，免得刚展开的又被旧结果收回去
+    private int _stateVersion;
+    // 最近一份快照：点展开时直接从它现建，不等下一轮刷新
+    private DownloadListSnapshot? _lastSnap;
+    // 实际绑定到列表的摊平序列：分区标题，展开的分区后面跟着它的社团标题，社团展开后再跟作品卡（见 ApplyPlan）
     private readonly ObservableCollection<object> _items = [];
     private readonly DispatcherTimer _refreshTimer = new() { Interval = TimeSpan.FromSeconds(1) };
     private readonly DispatcherTimer _usageTimer = new() { Interval = TimeSpan.FromSeconds(15) };
@@ -333,11 +453,13 @@ public partial class DownloadPage : UserControl
     private void RetranslateUi()
     {
         ClearNoLinkButton.Content = I18n.Tr("清除无可用连接");
+        ClearInvalidButton.Content = I18n.Tr("清除无效链接");
         ClearAllButton.Content = I18n.Tr("清空列表");
         ReparseAllButton.Content = I18n.Tr("全部重新解析");
         ShowDownloadedButton.Content = I18n.Tr("已下载");
         UsageLabel.ToolTip = UsageBar.ToolTip = I18n.Tr("点击查看各网盘流量详情");
         EmptyLabel.Text = I18n.Tr("下载列表为空");
+        _buttonWidths.Clear();   // 按钮文案随语言变，列宽要重量
         UpdateStartButton();
         Refresh();
     }
@@ -367,7 +489,7 @@ public partial class DownloadPage : UserControl
         if (DownloadEngine.IsRunning)
             DownloadEngine.Stop();
         else
-            DownloadEngine.Start();
+            DownloadEngine.StartByUser();
         UpdateStartButton();
     }
 
@@ -391,10 +513,10 @@ public partial class DownloadPage : UserControl
     /// 工具栏其余按钮按列表内容灰显：空列表点「清空列表」、没有失败项点「全部重新解析」都不会有任何反应。
     /// 判定规则与 Web 同源（<see cref="DownloadListActions.FlagsOf"/>，Web 由 /api/downloads 回传）。
     /// </summary>
-    private void UpdateToolbarButtons(IEnumerable<(string Status, string? Error)> items)
+    private void UpdateToolbarButtons(DownloadListActions.Flags flags)
     {
-        var flags = DownloadListActions.FlagsOf(items);
         ClearNoLinkButton.IsEnabled = flags.HasNoLink;
+        ClearInvalidButton.IsEnabled = flags.HasInvalid;
         ClearAllButton.IsEnabled = flags.HasRows;
         ReparseAllButton.IsEnabled = flags.CanReparse;
     }
@@ -408,10 +530,8 @@ public partial class DownloadPage : UserControl
         _usageLoading = true;
         try
         {
-            JsonElement? value;
-            using (var client = new DebridLinkClient())
-                value = await client.DownloadLimitsAsync();
-            UpdateUsage(value);
+            // 与 Web 的 /api/usage 共用进程内 15 秒缓存（DebridUsageCache），不再每次都请求 debrid-link
+            UpdateUsage(await DebridUsageCache.GetAsync());
         }
         catch (Exception)
         {
@@ -499,39 +619,37 @@ public partial class DownloadPage : UserControl
         catch (Exception) { return raw; }
     }
 
-    /// <summary>返回 (进度百分比, 实时速度 B/s 或 null)。</summary>
-    private static (int Pct, double? Speed) FileProgress(string uuid, string status, string dbLong)
+    /// <summary>作品卡的聚合状态（同 Web 的 AggregateStatus，这里经 Tr 翻译）。只为看得见的作品卡算。</summary>
+    private static (string Text, string Color) AggregateStatus(
+        string workId, IReadOnlyList<DownloadListSnapshot.FileRow> items, DateTime? freeUntil = null)
     {
-        if (status == "1")
-            return (100, null);
-        if (status == "3" && DownloadEngine.DownloadProgress.TryGetValue(uuid, out var info) &&
-            info.Total > 0)
-            return ((int)(info.Downloaded * 100 / info.Total), info.Speed);
-        // 等待/失败/无实时数据时，退回数据库中记录的进度（断点续传的已完成部分）
-        var pct = int.TryParse(dbLong, out var p) ? p : 0;
-        return (Math.Min(pct, 100), null);
-    }
-
-    private (string Text, string Color) AggregateStatus(
-        string workId, List<(string Status, string? Error)> items, DateTime? freeUntil = null)
-    {
-        var statuses = items.Select(i => i.Status).ToList();
-        var done = statuses.Count(s => s == "1");
-        if (statuses.Contains("3"))
+        var done = 0;
+        bool has3 = false, has5 = false, has0 = false, has4 = false, has6 = false;
+        foreach (var it in items)
+            switch (it.Status)
+            {
+                case "1": done++; break;
+                case "3": has3 = true; break;
+                case "5": has5 = true; break;
+                case "0": has0 = true; break;
+                case "4": has4 = true; break;
+                case "6": has6 = true; break;
+            }
+        if (has3)
             return (I18n.Format(I18n.Tr("下载中 {done}/{total}"),
-                ("done", done), ("total", statuses.Count)), "#60a5fa");
-        if (statuses.Contains("5"))
+                ("done", done), ("total", items.Count)), "#60a5fa");
+        if (has5)
             return (I18n.Tr("搜索可用下载连接"), "#facc15");
         // 等待的分卷全在等网盘免费间隔：写出几点轮到，免得以为卡住了（同文件行）
-        if (statuses.Contains("0") && freeUntil is { } until)
+        if (has0 && freeUntil is { } until)
             return (I18n.Format(I18n.Tr("免费间隔 {time}"), ("time", until.ToString("HH:mm")))
-                + $" {done}/{statuses.Count}", "#facc15");
-        if (statuses.Contains("0"))
+                + $" {done}/{items.Count}", "#facc15");
+        if (has0)
             return (I18n.Format(I18n.Tr("等待下载 {done}/{total}"),
-                ("done", done), ("total", statuses.Count)), "#facc15");
-        if (statuses.Contains("4"))
+                ("done", done), ("total", items.Count)), "#facc15");
+        if (has4)
             return (I18n.Format(I18n.Tr("已暂停 {done}/{total}"),
-                ("done", done), ("total", statuses.Count)), "#9aa4b2");
+                ("done", done), ("total", items.Count)), "#9aa4b2");
         // 源站没有的文件（'2' + skipped）是已终结的跳过项，不是待处理的失败：
         // 只要还有别的文件下成了，作品照常走完并入库，状态里只标注跳过了几个
         var skipped = items.Count(i => i.Status == "2" && DownloadEngine.IsSkipped(i.Error));
@@ -546,7 +664,7 @@ public partial class DownloadPage : UserControl
         }
         if (skipped > 0 && done == 0)
             return (I18n.Tr("源站无文件"), "#f87171");   // 整篇都没归档：没有任何文件可下，不会入库
-        if (statuses.Contains("6"))
+        if (has6)
             return (I18n.Tr("无可用下载连接"), "#f87171");
         // 全部分卷已下载完成：解压前/解压中/移动中显示对应状态
         if (DownloadEngine.UnzipProgress.TryGetValue(workId, out var unzip))
@@ -577,42 +695,63 @@ public partial class DownloadPage : UserControl
         return brush;
     }
 
-    private bool _refreshing;   // 上一次刷新（含后台查询）未完成时跳过本次，防止 tick 重入堆积
+    private bool _refreshing;      // 上一次刷新（含后台计算）未完成时不并发再起一轮，防止 tick 重入堆积
+    private bool _refreshPending;  // 刷新途中又被要求刷新（如刚删了作品）：这一轮结束后马上再来一轮
 
+    // ---------- 后台算好的显示数据（只读记录，UI 线程只负责把它们写进界面对象） ----------
+
+    private sealed record SectionView(string Key, string Label, string Downloading, string Waiting,
+        string FreeWait, string Failed, string Done, string Works, string Speed);
+
+    private sealed record MakerView(string Key, string SectionKey, string MakerKey, string Name, string Summary, string Speed);
+
+    private sealed record FileView(string Uuid, string Url, string RelPath, string FileName, int Pct,
+        string Speed, string StatusText, string Color, string? ErrorReason);
+
+    private sealed record WorkView(string Id, string SectionKey, string MakerKey, string DisplayName,
+        string StatusText, string StatusColor, double Pct, string Speed,
+        bool CanReparse, bool CanPause, bool CanResume, bool CanOpen, string PageUrl,
+        FileView[]? Files, (int Count, int Hash) Signature);
+
+    /// <param name="Makers">只含展开分区下的社团。</param>
+    /// <param name="Works">只含展开社团下的作品；其中展开着的作品带文件明细。</param>
+    private sealed record ViewPlan(DownloadListSnapshot Snap, int StateVersion,
+        List<SectionView> Sections, List<MakerView> Makers, List<WorkView> Works, bool AnyActive);
+
+    private static string MakerKeyOf(string section, string maker) => section + "\n" + maker;
+
+    /// <summary>
+    /// 刷新：读快照（与 Web /api/downloads 共用，见 DownloadListSnapshot）并算出显示数据都在后台线程，
+    /// UI 线程只把结果写进界面对象。分组、计数、状态文案、文件明细都不再每秒在 UI 线程上跑。
+    /// </summary>
     private async void Refresh()
     {
         if (_refreshing)
+        {
+            _refreshPending = true;
             return;
+        }
         _refreshing = true;
         try
         {
-            UpdateStartButton();
-            // 全表读放到后台线程，避免每秒在 UI 线程阻塞（连接池 + WAL 下并发安全）
-            var (rows, works) = await Task.Run(() =>
+            do
             {
-                DownloadListActions.ClearFinished();   // 已入库的作品自动移出下载列表（取代「清除已完成」，同 Web）
-                return (
-                Db.Select(
-                    "SELECT \"UUID\", \"work_id\", \"url\", \"status\", \"long\", \"error\", \"sub_path\", \"source\" FROM \"download_list\" ORDER BY rowid"),
-                // 「跳转作品」只给 works 里已有记录的番号（同 Web 的 canOpen：论坛源刚入队的占位番号可能还没有）；
-                // 顺带取社团真名（二级「社团/作者」分组，无记录归入未知社团）与作品名（列表显示名）
-                Db.Select(
-                    "SELECT \"work_id\", \"maker_name\", \"work_name\" FROM \"works\" WHERE \"work_id\" IN (SELECT DISTINCT \"work_id\" FROM \"download_list\")"));
-            });
-            if (rows != null)
-            {
-                var info = new Dictionary<string, (string Maker, string Name)>();
-                foreach (var w in works ?? [])
-                    info[w[0] as string ?? ""] = (w[1] as string ?? "", w[2] as string ?? "");
-                // 作品名还没有的（多为自动下载刚入队、尚未刮削元数据）后台补齐，下一轮刷新即显示作品名
-                foreach (var row in rows)
-                {
-                    var wid = row[1] as string ?? "";
-                    if (wid.Length > 0 && string.IsNullOrEmpty(info.GetValueOrDefault(wid).Name))
-                        _ = WebServer.EnsureWorkMetaAsync(wid);
-                }
-                ApplyRows(rows, info);   // 集合改动回到 UI 线程执行（await 后续接续在 UI 上下文）
-            }
+                _refreshPending = false;
+                UpdateStartButton();
+                // 展开状态拷一份给后台线程（UI 线程上的集合随点击变化）
+                var version = _stateVersion;
+                var secs = new HashSet<string>(_openSections);
+                var makers = new HashSet<string>(_openMakers);
+                var works = new HashSet<string>(_openWorks);
+                var plan = await Task.Run(() =>
+                    DownloadListSnapshot.Get() is { } snap ? BuildPlan(snap, secs, makers, works, version) : null);
+                if (plan == null)
+                    break;
+                // 后台算的时候用户点了展开/收起：按当前状态就着同一份快照重算（只算看得见的部分，很快）
+                if (plan.StateVersion != _stateVersion)
+                    plan = BuildPlan(plan.Snap, _openSections, _openMakers, _openWorks, _stateVersion);
+                ApplyPlan(plan, prune: true);
+            } while (_refreshPending);
         }
         finally
         {
@@ -620,267 +759,337 @@ public partial class DownloadPage : UserControl
         }
     }
 
-    private void ApplyRows(List<object?[]> rows, Dictionary<string, (string Maker, string Name)> info)
+    /// <summary>用户动了下载列表（删除 / 清空 / 重新解析…）：作废共享快照并立即刷新，不等它自然过期。</summary>
+    private void RefreshNow()
     {
-        // 按番号分组，同一番号合并为一个父条目
-        var groups = new Dictionary<string, List<(string Uuid, string Url, string Status, string Long, string? Error, string? SubPath)>>();
-        var order = new List<string>();
-        var sourceOf = new Dictionary<string, string?>();   // 作品 → 下载源（同一作品的文件来源一致，取首行）
-        foreach (var row in rows)
-        {
-            var workId = row[1] as string ?? "";
-            if (!groups.TryGetValue(workId, out var list))
-            {
-                groups[workId] = list = [];
-                order.Add(workId);
-                sourceOf[workId] = row[7] as string;
-            }
-            list.Add((row[0] as string ?? "", row[2] as string ?? "",
-                row[3] as string ?? "", row[4]?.ToString() ?? "", row[5] as string, row[6] as string));
-        }
-        // 工具栏按钮灰显跟着列表内容走（整表已在手上，不再额外查库）
-        UpdateToolbarButtons(rows.Select(r => (r[3] as string ?? "", r[5] as string)));
-
-        // 同步到现有集合（保留展开状态与滚动位置）
-        var anyActive = false;   // 是否存在下载中/等待/解压中的任务，用于空闲降频
-        var existing = _groups.ToDictionary(g => g.WorkId);
-        for (var i = _groups.Count - 1; i >= 0; i--)
-            if (!groups.ContainsKey(_groups[i].WorkId))
-                _groups.RemoveAt(i);
-
-        foreach (var workId in order)
-        {
-            var items = groups[workId];
-            if (!existing.TryGetValue(workId, out var group))
-            {
-                group = new DownloadGroupItem
-                {
-                    WorkId = workId,
-                };
-                _groups.Add(group);
-            }
-            group.Section = DownloadLanes.SectionOf(sourceOf[workId], items.Select(it => it.Url));
-            // 显示作品名（同 Web 的 DisplayNameOf）：没有作品名时才退回番号
-            var workInfo = info.GetValueOrDefault(workId);
-            group.DisplayName = string.IsNullOrEmpty(workInfo.Name) ? workId : workInfo.Name;
-            group.MakerKey = workInfo.Maker;
-
-            var statuses = items.Select(it => it.Status).ToList();
-            var (aggText, aggColor) = AggregateStatus(
-                workId, items.Select(it => (it.Status, it.Error)).ToList(),
-                FreeHostDownloader.WaitingUntilAll(items.Where(it => it.Status == "0").Select(it => it.Url)));
-            group.StatusText = aggText;
-            group.StatusBrush = BrushOf(aggColor);
-            // 该番号有分卷解析失败时显示"重新解析/重新搜索"按钮
-            group.ActionsVisibility = statuses.Contains("2") && workId.Length > 0
-                ? Visibility.Visible
-                : Visibility.Collapsed;
-            // 单独控制按钮：有下载中/等待分卷时可"停止"；有已暂停分卷时可"下载"（继续）
-            var hasActive = statuses.Any(s => s is "0" or "3");
-            var hasPaused = statuses.Contains("4");
-            anyActive |= hasActive || DownloadEngine.UnzipProgress.ContainsKey(workId);
-            group.PauseVisibility = hasActive && workId.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
-            group.ResumeVisibility = hasPaused && workId.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
-            group.OpenVisibility = info.ContainsKey(workId) ? Visibility.Visible : Visibility.Collapsed;
-
-            var totalPct = 0;
-            var totalSpeed = 0.0;
-            var children = group.Children;
-            var existingChildren = children.ToDictionary(c => c.Uuid);
-            for (var i = children.Count - 1; i >= 0; i--)
-                if (!items.Any(it => it.Uuid == children[i].Uuid))
-                    children.RemoveAt(i);
-            foreach (var it in items)
-            {
-                var (pct, speed) = FileProgress(it.Uuid, it.Status, it.Long);
-                totalPct += pct;
-                if (speed is { } s)
-                    totalSpeed += s;
-
-                var (rawText, color) = StatusMap.TryGetValue(it.Status, out var mapped)
-                    ? mapped
-                    : ((string?)null, "#cdd3de");
-                var text = rawText != null
-                    ? I18n.Tr(rawText)
-                    : I18n.Format(I18n.Tr("未知({status})"), ("status", it.Status));
-                // 解析失败：状态列直接显示具体原因的简短标签（如"文件失效"/"流量用尽"），完整说明见下方 ErrorReason
-                if (it.Status == "2")
-                    text = ParseErrorLabel(it.Error);
-                // 已完成、但存的是源站预览图而非原图
-                else if (it.Status == "1" && DownloadEngine.IsThumb(it.Error))
-                    text = I18n.Tr("已完成（预览图）");
-                // 网盘免费下载在等该网盘的下载间隔：写出几点轮到它，免得以为卡住了
-                else if (it.Status == "0" && FreeHostDownloader.WaitingUntil(it.Url) is { } until)
-                    text = I18n.Format(I18n.Tr("免费间隔 {time}"), ("time", until.ToString("HH:mm")));
-
-                if (!existingChildren.TryGetValue(it.Uuid, out var child))
-                {
-                    child = new DownloadFileItem { Uuid = it.Uuid };
-                    children.Add(child);
-                }
-                child.Url = it.Url;
-                // asmr 直链有作品内目录层级（sub_path 含子目录），用于构建目录树；
-                // 论坛源无 sub_path，回退到 URL 解码后的文件名（位于根层级）
-                var rel = string.IsNullOrEmpty(it.SubPath) ? FileNameOf(it.Url) : it.SubPath!;
-                child.RelPath = rel;
-                // 树中文件夹单独成节点，文件叶子只显示最后一段文件名
-                var slash = rel.LastIndexOf('/');
-                child.FileName = slash >= 0 ? rel[(slash + 1)..] : rel;
-                child.Pct = pct;
-                child.SpeedText = speed is { } sp ? FormatSpeed(sp) : "";
-                child.StatusText = text;
-                child.StatusBrush = BrushOf(color);
-                // 解析失败的分卷显示失败原因
-                if (it.Status == "2")
-                {
-                    child.ErrorReason = MapParseError(it.Error);
-                    child.ErrorVisibility = Visibility.Visible;
-                }
-                else
-                {
-                    child.ErrorVisibility = Visibility.Collapsed;
-                }
-            }
-
-            group.SpeedText = totalSpeed > 0 ? FormatSpeed(totalSpeed) : "";
-            // 解压中时父进度条改为显示解压进度，否则显示分卷下载进度均值
-            group.Pct = DownloadEngine.UnzipProgress.TryGetValue(workId, out var unzip)
-                ? unzip.Pct
-                : (double)totalPct / Math.Max(1, items.Count);
-
-            // 目录树仅在文件集合结构变化时重建（保留文件夹展开状态、避免每秒刷新闪烁）；
-            // 结构不变时叶子对象就地更新进度，树中引用同一对象自动刷新
-            var signature = string.Join("|", group.Children.Select(c => c.RelPath));
-            if (group.TreeSignature != signature)
-            {
-                group.TreeSignature = signature;
-                RebuildTree(group);
-            }
-        }
-
-        // 下载源分区汇总（同 Web /api/downloads 的 sections）
-        var bySection = _groups.GroupBy(g => g.Section).ToDictionary(x => x.Key, x => x.ToList());
-        foreach (var key in _sections.Keys.Where(k => !bySection.ContainsKey(k)).ToList())
-            _sections.Remove(key);
-        foreach (var (key, label) in DownloadLanes.All)
-        {
-            if (!bySection.TryGetValue(key, out var works))
-                continue;
-            if (!_sections.TryGetValue(key, out var section))
-                _sections[key] = section = new DownloadSectionItem { Key = key, Label = I18n.Tr(label) };
-            var files = works.SelectMany(g => groups[g.WorkId]).ToList();
-            var downloading = files.Count(f => f.Status == "3");
-            var waiting = files.Count(f => f.Status == "0");
-            var failed = files.Count(f => f.Status == "2" && !DownloadEngine.IsSkipped(f.Error));
-            section.DownloadingText = downloading > 0 ? $"{I18n.Tr("下载中")} {downloading}" : "";
-            section.WaitingText = waiting > 0 ? $"{I18n.Tr("等待")} {waiting}" : "";
-            // 等待的分卷全在等网盘免费间隔时，写出最早几点轮到（同 Web 的 freeWait）
-            section.FreeWaitText = FreeHostDownloader.WaitingUntilAll(
-                files.Where(f => f.Status == "0").Select(f => f.Url)) is { } fw
-                ? I18n.Format(I18n.Tr("免费间隔 {time}"), ("time", fw.ToString("HH:mm")))
-                : "";
-            section.FailedText = failed > 0 ? $"{I18n.Tr("失败")} {failed}" : "";
-            section.DoneText = $"{I18n.Tr("已完成")} {files.Count(f => f.Status == "1")}/{files.Count}";
-            section.WorksText = I18n.Format(I18n.Tr("{count} 个作品"), ("count", works.Count.ToString()));
-            var speed = files.Sum(f => FileProgress(f.Uuid, f.Status, f.Long).Speed ?? 0);
-            section.SpeedText = speed > 0 ? FormatSpeed(speed) : "";
-        }
-        // 二级社团/作者（同 Web 的 sections[].makers）：同一分区内按社团真名归并，顺序取作品首次出现的顺序
-        var byId = _groups.ToDictionary(g => g.WorkId);
-        var worksOfMaker = new Dictionary<string, List<string>>();
-        var makerOrder = new List<DownloadMakerItem>();
-        foreach (var workId in order)
-        {
-            var g = byId[workId];
-            var key = g.Section + "\n" + g.MakerKey;
-            if (!_makers.TryGetValue(key, out var maker))
-                _makers[key] = maker = new DownloadMakerItem { Key = key, SectionKey = g.Section, MakerKey = g.MakerKey };
-            if (!worksOfMaker.TryGetValue(key, out var ids))
-            {
-                worksOfMaker[key] = ids = [];
-                makerOrder.Add(maker);
-            }
-            ids.Add(workId);
-        }
-        foreach (var key in _makers.Keys.Where(k => !worksOfMaker.ContainsKey(k)).ToList())
-            _makers.Remove(key);
-        foreach (var maker in makerOrder)
-        {
-            var ids = worksOfMaker[maker.Key];
-            var g = byId[ids[0]];
-            maker.Name = g.MakerKey.Length == 0 ? I18n.Tr("未知社团") : MakerAliasService.Display(g.MakerKey);
-            var files = ids.SelectMany(id => groups[id]).ToList();
-            var downloading = files.Count(f => f.Status == "3");
-            var waiting = files.Count(f => f.Status == "0");
-            var failed = files.Count(f => f.Status == "2" && !DownloadEngine.IsSkipped(f.Error));
-            var done = files.Count(f => f.Status == "1");
-            var parts = new List<string>();
-            if (downloading > 0) parts.Add($"{I18n.Tr("下载中")} {downloading}");
-            if (waiting > 0) parts.Add($"{I18n.Tr("等待")} {waiting}");
-            if (failed > 0) parts.Add($"{I18n.Tr("失败")} {failed}");
-            parts.Add($"{I18n.Tr("已完成")} {done}/{files.Count}");
-            parts.Add(I18n.Format(I18n.Tr("{count} 个作品"), ("count", ids.Count.ToString())));
-            maker.SummaryText = string.Join("  ·  ", parts);
-            var speed = files.Sum(f => FileProgress(f.Uuid, f.Status, f.Long).Speed ?? 0);
-            maker.SpeedText = speed > 0 ? FormatSpeed(speed) : "";
-        }
-        _makerOrder = makerOrder;
-        SyncItems();
-
-        // 有活动任务时每秒刷新（进度平滑）；全部完成/失败/空闲时降到 3 秒，减少空转开销
-        var wanted = TimeSpan.FromSeconds(anyActive ? 1 : 3);
-        if (_refreshTimer.Interval != wanted)
-            _refreshTimer.Interval = wanted;
+        DownloadListSnapshot.Invalidate();
+        Refresh();
     }
 
     /// <summary>
-    /// 把「分区标题 + 展开分区下的作品卡」摊平同步进绑定列表。逐位比对、只移动/插入/删除有变化的项，
-    /// 未变的行不重建（保留作品卡展开状态与滚动位置，同原先按番号就地更新的做法）。
+    /// 由快照算出要显示的内容（可在后台线程跑：只读快照与实时进度字典，不碰界面对象）。
+    /// 分区标题全算；社团只算展开分区下的；作品只算展开社团下的；文件明细只算展开着的作品。
     /// </summary>
-    private void SyncItems()
+    private static ViewPlan BuildPlan(DownloadListSnapshot snap, IReadOnlySet<string> openSecs,
+        IReadOnlySet<string> openMakers, IReadOnlySet<string> openWorks, int version)
     {
-        var wanted = new List<object>();
-        foreach (var (key, _) in DownloadLanes.All)
+        var sections = new List<SectionView>(snap.Sections.Count);
+        var makers = new List<MakerView>();
+        var works = new List<WorkView>();
+        foreach (var s in snap.Sections)
         {
-            if (!_sections.TryGetValue(key, out var section))
+            // 下载源分区汇总（同 Web /api/downloads 的 sections）：计数来自快照，速度与免费间隔现取
+            var c = s.Counts;
+            var speed = DownloadListSnapshot.SpeedOf(s.ActiveUuids);
+            sections.Add(new SectionView(s.Key, I18n.Tr(s.Label),
+                c.Downloading > 0 ? $"{I18n.Tr("下载中")} {c.Downloading}" : "",
+                c.Waiting > 0 ? $"{I18n.Tr("等待")} {c.Waiting}" : "",
+                // 等待的分卷全在等网盘免费间隔时，写出最早几点轮到（同 Web 的 freeWait）
+                FreeHostDownloader.WaitingUntilAll(s.WaitingUrls) is { } fw
+                    ? I18n.Format(I18n.Tr("免费间隔 {time}"), ("time", fw.ToString("HH:mm")))
+                    : "",
+                c.Failed > 0 ? $"{I18n.Tr("失败")} {c.Failed}" : "",
+                $"{I18n.Tr("已完成")} {c.Done}/{c.Files}",
+                I18n.Format(I18n.Tr("{count} 个作品"), ("count", s.Works.Count.ToString())),
+                speed > 0 ? FormatSpeed(speed) : ""));
+            if (!openSecs.Contains(s.Key))
                 continue;
-            wanted.Add(section);
-            if (!section.IsExpanded)
-                continue;
-            foreach (var maker in _makerOrder.Where(m => m.SectionKey == key))
+            // 二级社团/作者（同 Web 的 sections[].makers）：顺序取作品首次出现的顺序
+            foreach (var m in s.Makers)
             {
-                wanted.Add(maker);
-                if (maker.IsExpanded)
-                    wanted.AddRange(_groups.Where(g => g.Section == key && g.MakerKey == maker.MakerKey));
+                var key = MakerKeyOf(s.Key, m.Key);
+                var mc = m.Counts;
+                var parts = new List<string>();
+                if (mc.Downloading > 0) parts.Add($"{I18n.Tr("下载中")} {mc.Downloading}");
+                if (mc.Waiting > 0) parts.Add($"{I18n.Tr("等待")} {mc.Waiting}");
+                if (mc.Failed > 0) parts.Add($"{I18n.Tr("失败")} {mc.Failed}");
+                parts.Add($"{I18n.Tr("已完成")} {mc.Done}/{mc.Files}");
+                parts.Add(I18n.Format(I18n.Tr("{count} 个作品"), ("count", m.Works.Count.ToString())));
+                var mSpeed = DownloadListSnapshot.SpeedOf(m.ActiveUuids);
+                makers.Add(new MakerView(key, s.Key, m.Key,
+                    m.Key.Length == 0 ? I18n.Tr("未知社团") : MakerAliasService.Display(m.Key),
+                    string.Join("  ·  ", parts), mSpeed > 0 ? FormatSpeed(mSpeed) : ""));
+                if (!openMakers.Contains(key))
+                    continue;
+                foreach (var w in m.Works)
+                    works.Add(BuildWork(w, openWorks.Contains(w.Id)));
             }
         }
-        for (var i = 0; i < wanted.Count; i++)
-        {
-            if (i < _items.Count && ReferenceEquals(_items[i], wanted[i]))
-                continue;
-            var at = -1;
-            for (var j = i + 1; j < _items.Count; j++)
-                if (ReferenceEquals(_items[j], wanted[i]))
-                {
-                    at = j;
-                    break;
-                }
-            if (at >= 0)
-                _items.Move(at, i);
-            else
-                _items.Insert(i, wanted[i]);
-        }
-        while (_items.Count > wanted.Count)
-            _items.RemoveAt(_items.Count - 1);
+        // 有活动任务（下载中/等待/解压中）时每秒刷新，否则降频
+        return new ViewPlan(snap, version, sections, makers, works,
+            snap.AnyActive || !DownloadEngine.UnzipProgress.IsEmpty);
     }
 
-    /// <summary>点分区标题：展开/收起该下载源（默认折叠）。</summary>
+    private static WorkView BuildWork(DownloadListSnapshot.Work w, bool withFiles)
+    {
+        var (aggText, aggColor) = AggregateStatus(w.Id, w.Files, FreeHostDownloader.WaitingUntilAll(w.WaitingUrls));
+        var totalPct = 0;
+        foreach (var f in w.Files)
+            totalPct += DownloadListSnapshot.FileProgress(f).Pct;
+        var speed = DownloadListSnapshot.SpeedOf(w.ActiveUuids);
+        // 解压中时父进度条改为显示解压进度，否则显示分卷下载进度均值
+        var pct = DownloadEngine.UnzipProgress.TryGetValue(w.Id, out var unzip)
+            ? unzip.Pct
+            : (double)totalPct / Math.Max(1, w.Files.Length);
+        FileView[]? files = null;
+        (int, int) sig = default;
+        if (withFiles)
+            (files, sig) = BuildFiles(w);
+        var hasId = w.Id.Length > 0;
+        return new WorkView(w.Id, w.Section, w.MakerKey,
+            // 显示作品名（同 Web 的 DisplayNameOf）：没有作品名时才退回番号
+            w.Name.Length == 0 ? w.Id : w.Name,
+            aggText, aggColor, pct, speed > 0 ? FormatSpeed(speed) : "",
+            // 有分卷解析失败时显示"重新解析/重新搜索"；有下载中/等待分卷可"停止"；有已暂停分卷可"下载"（继续）
+            w.HasFailed && hasId, w.HasActive && hasId, w.HasPaused && hasId,
+            // 「跳转作品」只给 works 里已有记录的番号（同 Web 的 canOpen）；「源站页面」同 Web 的 pageUrl
+            w.HasRecord, w.PageUrl, files, sig);
+    }
+
+    /// <summary>一个作品的文件明细 + 目录结构签名（文件数 + 相对路径/UUID 序列的哈希，替代原先拼整串路径比较）。</summary>
+    private static (FileView[] Files, (int Count, int Hash) Signature) BuildFiles(DownloadListSnapshot.Work w)
+    {
+        var list = new FileView[w.Files.Length];
+        var hash = new HashCode();
+        for (var i = 0; i < list.Length; i++)
+        {
+            var f = w.Files[i];
+            var (pct, speed) = DownloadListSnapshot.FileProgress(f);
+            var (rawText, color) = StatusMap.TryGetValue(f.Status, out var mapped)
+                ? mapped
+                : ((string?)null, "#cdd3de");
+            var text = rawText != null
+                ? I18n.Tr(rawText)
+                : I18n.Format(I18n.Tr("未知({status})"), ("status", f.Status));
+            // 解析失败：状态列直接显示具体原因的简短标签（如"文件失效"/"流量用尽"），完整说明见下方 ErrorReason
+            if (f.Status == "2")
+                text = ParseErrorLabel(f.Error);
+            // 已完成、但存的是源站预览图而非原图
+            else if (f.Status == "1" && DownloadEngine.IsThumb(f.Error))
+                text = I18n.Tr("已完成（预览图）");
+            // 网盘免费下载在等该网盘的下载间隔：写出几点轮到它，免得以为卡住了
+            else if (f.Status == "0" && FreeHostDownloader.WaitingUntil(f.Url) is { } until)
+                text = I18n.Format(I18n.Tr("免费间隔 {time}"), ("time", until.ToString("HH:mm")));
+            // asmr 直链有作品内目录层级（sub_path 含子目录），用于构建目录树；
+            // 论坛源无 sub_path，回退到 URL 解码后的文件名（位于根层级）
+            var rel = string.IsNullOrEmpty(f.SubPath) ? FileNameOf(f.Url) : f.SubPath!;
+            // 树中文件夹单独成节点，文件叶子只显示最后一段文件名
+            var slash = rel.LastIndexOf('/');
+            list[i] = new FileView(f.Uuid, f.Url, rel, slash >= 0 ? rel[(slash + 1)..] : rel, pct,
+                speed is { } sp ? FormatSpeed(sp) : "", text, color,
+                f.Status == "2" ? MapParseError(f.Error) : null);   // 解析失败的分卷显示失败原因
+            hash.Add(f.Uuid, StringComparer.Ordinal);
+            hash.Add(rel, StringComparer.Ordinal);
+        }
+        return (list, (list.Length, hash.ToHashCode()));
+    }
+
+    /// <summary>
+    /// 把算好的显示数据写进界面对象（UI 线程）。<paramref name="prune"/>：按这份快照清掉已不存在的分区/社团/作品的展开记录
+    /// （定时刷新时做；点击展开时用的可能是旧快照，不清）。
+    /// </summary>
+    private void ApplyPlan(ViewPlan plan, bool prune)
+    {
+        _lastSnap = plan.Snap;
+        // 工具栏按钮灰显跟着列表内容走（快照里已按全部记录算好，与 Web 同源）
+        UpdateToolbarButtons(plan.Snap.Flags);
+
+        if (prune)
+        {
+            var liveMakers = new HashSet<string>();
+            foreach (var s in plan.Snap.Sections)
+                foreach (var m in s.Makers)
+                    liveMakers.Add(MakerKeyOf(s.Key, m.Key));
+            _openSections.RemoveWhere(k => plan.Snap.Sections.All(s => s.Key != k));
+            _openMakers.RemoveWhere(k => !liveMakers.Contains(k));
+            _openWorks.RemoveWhere(id => !plan.Snap.ById.ContainsKey(id));
+        }
+
+        // 一级：下载源分区
+        var liveSecs = new HashSet<string>();
+        foreach (var sv in plan.Sections)
+        {
+            liveSecs.Add(sv.Key);
+            if (!_sections.TryGetValue(sv.Key, out var section))
+                _sections[sv.Key] = section = new DownloadSectionItem { Key = sv.Key, Label = sv.Label };
+            section.IsExpanded = _openSections.Contains(sv.Key);
+            section.DownloadingText = sv.Downloading;
+            section.WaitingText = sv.Waiting;
+            section.FreeWaitText = sv.FreeWait;
+            section.FailedText = sv.Failed;
+            section.DoneText = sv.Done;
+            section.WorksText = sv.Works;
+            section.SpeedText = sv.Speed;
+        }
+        foreach (var key in _sections.Keys.Where(k => !liveSecs.Contains(k)).ToList())
+            _sections.Remove(key);
+
+        // 二级：社团/作者（只有展开分区下的）
+        var liveMakerItems = new HashSet<string>();
+        foreach (var mv in plan.Makers)
+        {
+            liveMakerItems.Add(mv.Key);
+            if (!_makers.TryGetValue(mv.Key, out var maker))
+                _makers[mv.Key] = maker = new DownloadMakerItem { Key = mv.Key, SectionKey = mv.SectionKey, MakerKey = mv.MakerKey };
+            maker.IsExpanded = _openMakers.Contains(mv.Key);
+            maker.Name = mv.Name;
+            maker.SummaryText = mv.Summary;
+            maker.SpeedText = mv.Speed;
+        }
+        foreach (var key in _makers.Keys.Where(k => !liveMakerItems.Contains(k)).ToList())
+            _makers.Remove(key);
+
+        // 三级：作品卡（只有展开社团下的）
+        var liveWorks = new HashSet<string>();
+        double actsWidth = 0;
+        foreach (var wv in plan.Works)
+        {
+            liveWorks.Add(wv.Id);
+            if (!_groups.TryGetValue(wv.Id, out var group))
+            {
+                group = new DownloadGroupItem { WorkId = wv.Id };
+                group.IsExpanded = _openWorks.Contains(wv.Id);   // 先恢复展开状态再挂事件，不触发现建
+                group.PropertyChanged += Group_PropertyChanged;
+                _groups[wv.Id] = group;
+            }
+            group.Section = wv.SectionKey;
+            group.MakerKey = wv.MakerKey;
+            group.DisplayName = wv.DisplayName;
+            group.StatusText = wv.StatusText;
+            group.StatusBrush = BrushOf(wv.StatusColor);
+            group.ActionsVisibility = wv.CanReparse ? Visibility.Visible : Visibility.Collapsed;
+            group.PauseVisibility = wv.CanPause ? Visibility.Visible : Visibility.Collapsed;
+            group.ResumeVisibility = wv.CanResume ? Visibility.Visible : Visibility.Collapsed;
+            group.OpenVisibility = wv.CanOpen ? Visibility.Visible : Visibility.Collapsed;
+            group.PageUrl = wv.PageUrl;
+            group.SpeedText = wv.Speed;
+            group.Pct = wv.Pct;
+            if (group.IsExpanded && wv.Files != null)
+                ApplyFiles(group, wv.Files, wv.Signature);
+            else if (!group.IsExpanded && group.Files.Count > 0)
+                group.ClearFiles();
+            actsWidth = Math.Max(actsWidth, ActionsWidthOf(wv));
+        }
+        foreach (var id in _groups.Keys.Where(k => !liveWorks.Contains(k)).ToList())
+        {
+            // 移出列表（社团收起、作品删除）：解开事件、丢掉文件明细，展开状态留在 _openWorks 里
+            var g = _groups[id];
+            g.PropertyChanged -= Group_PropertyChanged;
+            g.ClearFiles();
+            _groups.Remove(id);
+        }
+        // 按钮列统一取当前列出的作品里按钮最多那一行的宽度（同 Web 的 dacts-w），进度条与状态才上下对齐
+        var acts = new GridLength(Math.Ceiling(actsWidth) + 10);   // + 按钮组左外边距 10
+        foreach (var g in _groups.Values)
+            g.ActsWidth = acts;
+
+        // 摊平：分区标题，展开分区后跟社团标题，展开社团后跟作品卡
+        var makersOf = new Dictionary<string, List<MakerView>>();
+        foreach (var mv in plan.Makers)
+        {
+            if (!makersOf.TryGetValue(mv.SectionKey, out var list))
+                makersOf[mv.SectionKey] = list = [];
+            list.Add(mv);
+        }
+        var worksOf = new Dictionary<string, List<WorkView>>();
+        foreach (var wv in plan.Works)
+        {
+            var key = MakerKeyOf(wv.SectionKey, wv.MakerKey);
+            if (!worksOf.TryGetValue(key, out var list))
+                worksOf[key] = list = [];
+            list.Add(wv);
+        }
+        var wanted = new List<object>();
+        foreach (var sv in plan.Sections)
+        {
+            wanted.Add(_sections[sv.Key]);
+            if (!_openSections.Contains(sv.Key) || !makersOf.TryGetValue(sv.Key, out var ms))
+                continue;
+            foreach (var mv in ms)
+            {
+                wanted.Add(_makers[mv.Key]);
+                if (_openMakers.Contains(mv.Key) && worksOf.TryGetValue(mv.Key, out var ws))
+                    foreach (var wv in ws)
+                        wanted.Add(_groups[wv.Id]);
+            }
+        }
+        SyncList(_items, wanted);
+
+        // 有活动任务时每秒刷新（进度平滑）；全部完成/失败/空闲时降到 3 秒，减少空转开销
+        var interval = TimeSpan.FromSeconds(plan.AnyActive ? 1 : 3);
+        if (_refreshTimer.Interval != interval)
+            _refreshTimer.Interval = interval;
+    }
+
+    /// <summary>把文件明细写进作品卡：对象按 UUID 复用、就地更新；文件集合结构变了才重建目录树。</summary>
+    private static void ApplyFiles(DownloadGroupItem group, FileView[] files, (int Count, int Hash) signature)
+    {
+        var old = group.FileByUuid;
+        var next = new Dictionary<string, DownloadFileItem>(files.Length);
+        group.Files.Clear();
+        foreach (var fv in files)
+        {
+            if (!old.TryGetValue(fv.Uuid, out var item))
+                item = new DownloadFileItem { Uuid = fv.Uuid };
+            item.Url = fv.Url;
+            item.RelPath = fv.RelPath;
+            item.FileName = fv.FileName;
+            item.Pct = fv.Pct;
+            item.SpeedText = fv.Speed;
+            item.StatusText = fv.StatusText;
+            item.StatusBrush = BrushOf(fv.Color);
+            if (fv.ErrorReason != null)
+            {
+                item.ErrorReason = fv.ErrorReason;
+                item.ErrorVisibility = Visibility.Visible;
+            }
+            else
+            {
+                item.ErrorVisibility = Visibility.Collapsed;
+            }
+            next[fv.Uuid] = item;
+            group.Files.Add(item);
+        }
+        group.FileByUuid = next;
+        // 目录树仅在文件集合结构变化时重建（保留文件夹展开状态、避免每秒刷新闪烁）；
+        // 结构不变时叶子对象就地更新进度，树中引用同一对象自动刷新
+        if (group.TreeSignature != signature)
+        {
+            group.TreeSignature = signature;
+            group.RebuildTree();
+        }
+    }
+
+    /// <summary>作品卡展开/收起（卡上的 ▸ 绑定 IsExpanded）：展开即用最近一份快照现建文件明细，收起即丢掉。</summary>
+    private void Group_PropertyChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
+    {
+        if (e.PropertyName != nameof(DownloadGroupItem.IsExpanded) || sender is not DownloadGroupItem group)
+            return;
+        _stateVersion++;
+        if (group.IsExpanded)
+        {
+            _openWorks.Add(group.WorkId);
+            if (_lastSnap != null && _lastSnap.ById.TryGetValue(group.WorkId, out var work))
+            {
+                var (files, sig) = BuildFiles(work);
+                ApplyFiles(group, files, sig);
+            }
+        }
+        else
+        {
+            _openWorks.Remove(group.WorkId);
+            group.ClearFiles();
+        }
+    }
+
+    /// <summary>点分区标题：展开/收起该下载源（默认折叠）。立即按最近一份快照重排，不等下一轮刷新。</summary>
     private void Section_Click(object sender, MouseButtonEventArgs e)
     {
         if ((sender as FrameworkElement)?.DataContext is not DownloadSectionItem section)
             return;
-        section.IsExpanded = !section.IsExpanded;
-        SyncItems();
+        if (!_openSections.Remove(section.Key))
+            _openSections.Add(section.Key);
+        ApplyExpandChange();
     }
 
     /// <summary>点社团/作者标题：展开/收起该社团下的作品（默认折叠）。</summary>
@@ -888,34 +1097,80 @@ public partial class DownloadPage : UserControl
     {
         if ((sender as FrameworkElement)?.DataContext is not DownloadMakerItem maker)
             return;
-        maker.IsExpanded = !maker.IsExpanded;
-        SyncItems();
+        if (!_openMakers.Remove(maker.Key))
+            _openMakers.Add(maker.Key);
+        ApplyExpandChange();
     }
 
-    /// <summary>按各分卷的相对路径（含子目录）把扁平文件列表重建为文件夹/文件目录树。</summary>
-    private static void RebuildTree(DownloadGroupItem group)
+    private void ApplyExpandChange()
     {
-        group.Nodes.Clear();
-        // 按完整子目录路径缓存文件夹节点；空路径表示根（直接放入 group.Nodes）
-        var folderByPath = new Dictionary<string, DownloadFolderItem>(StringComparer.Ordinal);
-        foreach (var child in group.Children)
+        _stateVersion++;
+        // 只算看得见的部分（展开的那一个分区/社团），在 UI 线程上直接做，点下去立刻有反应
+        if (_lastSnap != null)
+            ApplyPlan(BuildPlan(_lastSnap, _openSections, _openMakers, _openWorks, _stateVersion), prune: false);
+    }
+
+    /// <summary>
+    /// 把 <paramref name="target"/> 逐位同步成 <paramref name="wanted"/>：只删除/插入/移动有变化的项，
+    /// 未变的行不重建（保留作品卡展开状态与滚动位置）。下载列表与作品卡内的目录树共用。
+    /// </summary>
+    internal static void SyncList(ObservableCollection<object> target, IReadOnlyList<object> wanted)
+    {
+        // 先删掉不再需要的行：收起一个分区时只是一串删除，不会把后面每一行都 Move 一遍
+        var wantedSet = new HashSet<object>(wanted, ReferenceEqualityComparer.Instance);
+        for (var i = target.Count - 1; i >= 0; i--)
+            if (!wantedSet.Contains(target[i]))
+                target.RemoveAt(i);
+        var present = new HashSet<object>(target, ReferenceEqualityComparer.Instance);
+        for (var i = 0; i < wanted.Count; i++)
         {
-            var parts = child.RelPath.Split('/', StringSplitOptions.RemoveEmptyEntries);
-            ObservableCollection<object> parent = group.Nodes;
-            var accum = "";
-            for (var i = 0; i < parts.Length - 1; i++)   // 末段为文件名，前面均为目录
+            if (i < target.Count && ReferenceEquals(target[i], wanted[i]))
+                continue;
+            if (!present.Contains(wanted[i]))
             {
-                accum = accum.Length == 0 ? parts[i] : accum + "/" + parts[i];
-                if (!folderByPath.TryGetValue(accum, out var folder))
-                {
-                    folder = new DownloadFolderItem { Name = parts[i] };
-                    folderByPath[accum] = folder;
-                    parent.Add(folder);
-                }
-                parent = folder.Children;
+                // 新行（展开分区/社团、新入队）：直接插入，不必往后找
+                target.Insert(i, wanted[i]);
+                present.Add(wanted[i]);
+                continue;
             }
-            parent.Add(child);
+            // 已在列表里但位置变了（少见：重新排序）才线性找一次
+            for (var j = i + 1; j < target.Count; j++)
+                if (ReferenceEquals(target[j], wanted[i]))
+                {
+                    target.Move(j, i);
+                    break;
+                }
         }
+        while (target.Count > wanted.Count)
+            target.RemoveAt(target.Count - 1);
+    }
+
+    // ---------- 按钮列宽（同 Web 的 dacts-w：取按钮最多那一行的实测宽度） ----------
+
+    private readonly Dictionary<string, double> _buttonWidths = new();
+
+    /// <summary>一颗行内小按钮（MiniButton）的宽度 + 按钮间距 6，按文案缓存（语言切换时清空）。</summary>
+    private double ButtonWidth(string text)
+    {
+        if (_buttonWidths.TryGetValue(text, out var w))
+            return w;
+        var probe = new Button { Content = text, Style = TryFindResource("MiniButton") as Style };
+        probe.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+        // 量的时候不在可视树里、继承不到页面字体，留 4px 余量免得最后一颗被裁
+        w = probe.DesiredSize.Width + 6 + 4;
+        _buttonWidths[text] = w;
+        return w;
+    }
+
+    private double ActionsWidthOf(WorkView wv)
+    {
+        var w = ButtonWidth(I18n.Tr("删除"));   // 删除始终显示
+        if (wv.CanOpen) w += ButtonWidth(I18n.Tr("跳转作品"));
+        if (wv.PageUrl.Length > 0) w += ButtonWidth(I18n.Tr("源站页面"));
+        if (wv.CanResume) w += ButtonWidth(I18n.Tr("下载"));
+        if (wv.CanPause) w += ButtonWidth(I18n.Tr("停止"));
+        if (wv.CanReparse) w += ButtonWidth(I18n.Tr("重新解析")) + ButtonWidth(I18n.Tr("重新搜索"));
+        return w;
     }
 
     // ---------- 操作 ----------
@@ -928,8 +1183,8 @@ public partial class DownloadPage : UserControl
         Db.Execute(
             "UPDATE \"download_list\" SET \"status\" = '0', \"error\" = NULL WHERE \"work_id\" = @w AND \"status\" = '2'",
             ("@w", group.WorkId));
-        DownloadEngine.Start();
-        Refresh();
+        DownloadEngine.StartByUser();
+        RefreshNow();
     }
 
     /// <summary>复制该分卷的原始网盘下载链接到剪贴板。</summary>
@@ -1094,12 +1349,12 @@ public partial class DownloadPage : UserControl
         if ((sender as FrameworkElement)?.DataContext is not DownloadGroupItem group)
             return;
         if (!InAppDialog.Confirm(this,
-                I18n.Format(I18n.Tr("将删除 {id} 已下载的分卷与文件夹，并重新搜索。是否继续？"),
+                I18n.Format(I18n.Tr("将删除 {id} 在下载缓存里的分卷与文件夹并重新搜索（已入库的作品不受影响）。是否继续？"),
                     ("id", group.WorkId)),
-                I18n.Tr("重新搜索")))
+                I18n.Tr("重新搜索"), danger: true))
             return;
         DownloadEngine.PurgeWorkDownload(group.WorkId);
-        Refresh();
+        RefreshNow();
         ResearchRequested?.Invoke(group.WorkId);
     }
 
@@ -1109,6 +1364,14 @@ public partial class DownloadPage : UserControl
             OpenWorkRequested?.Invoke(group.WorkId);
     }
 
+    /// <summary>「源站页面」：用系统默认浏览器打开作品在源站的页面（对齐 Web 的 a.mini 外链）。</summary>
+    private void OpenPage_Click(object sender, RoutedEventArgs e)
+    {
+        if ((sender as FrameworkElement)?.DataContext is not DownloadGroupItem group || group.PageUrl.Length == 0) return;
+        try { System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(group.PageUrl) { UseShellExecute = true }); }
+        catch (Exception ex) { Logger.Error($"打开源站页面失败: {group.PageUrl} {ex.Message}"); }
+    }
+
     /// <summary>单独下载（继续）该作品：解除暂停并启动下载。</summary>
     private void DownloadOne_Click(object sender, RoutedEventArgs e)
     {
@@ -1116,7 +1379,7 @@ public partial class DownloadPage : UserControl
             return;
         DownloadEngine.ResumeWork(group.WorkId);
         UpdateStartButton();
-        Refresh();
+        RefreshNow();
     }
 
     /// <summary>单独停止该作品的下载（停到断点）。</summary>
@@ -1125,7 +1388,7 @@ public partial class DownloadPage : UserControl
         if ((sender as FrameworkElement)?.DataContext is not DownloadGroupItem group)
             return;
         DownloadEngine.PauseWork(group.WorkId);
-        Refresh();
+        RefreshNow();
     }
 
     /// <summary>单独删除该作品：从下载列表移除，并删除 works 表记录。</summary>
@@ -1134,31 +1397,46 @@ public partial class DownloadPage : UserControl
         if ((sender as FrameworkElement)?.DataContext is not DownloadGroupItem group)
             return;
         if (!InAppDialog.Confirm(this,
-                I18n.Format(I18n.Tr("将从下载列表删除 {id}，并删除其作品记录与下载缓存。是否继续？"),
+                I18n.Format(I18n.Tr("将从下载列表删除 {id}。未入库的作品会连同下载缓存一起删除；已入库的作品不受影响。是否继续？"),
                     ("id", group.WorkId)),
-                I18n.Tr("删除")))
+                I18n.Tr("删除"), danger: true))
             return;
         DownloadEngine.DeleteWork(group.WorkId);
-        Refresh();
+        RefreshNow();
     }
 
     // 三个批量动作都走 DownloadListActions（与 Web 的 /api/clearnolink|clearall|reparseall 同一实现）
     private void ClearNoLinkButton_Click(object sender, RoutedEventArgs e)
     {
+        if (!InAppDialog.Confirm(this,
+                I18n.Tr("把所有「无可用下载连接」的作品从下载列表移除？（已入库的作品不受影响）"),
+                I18n.Tr("清除无可用连接"), danger: true))
+            return;
         DownloadListActions.ClearNoLink();
-        Refresh();
+        RefreshNow();
+    }
+
+    // 与 Web 的 /api/clearinvalid 同一实现（DownloadListActions.ClearInvalid）
+    private void ClearInvalidButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (!InAppDialog.Confirm(this,
+                I18n.Tr("把含有失效链接（文件失效、网盘不支持、需会员等）的作品从下载列表移除？已下载的部分文件会一并删除；已入库的作品不受影响。"),
+                I18n.Tr("清除无效链接"), danger: true))
+            return;
+        DownloadListActions.ClearInvalid();
+        RefreshNow();
     }
 
     private void ClearAllButton_Click(object sender, RoutedEventArgs e)
     {
-        if (_groups.Count == 0)
+        if (_lastSnap is not { Works.Count: > 0 })
             return;
         if (!InAppDialog.Confirm(this,
                 I18n.Tr("确定要清空整个下载列表吗？等待中的任务也会被删除。"),
-                I18n.Tr("清空下载列表")))
+                I18n.Tr("清空下载列表"), danger: true))
             return;
         DownloadListActions.ClearAll();
-        Refresh();
+        RefreshNow();
     }
 
     /// <summary>全部重新解析：解析失败分卷重新排队，「无可用下载连接」占位行重新自动解析。</summary>
@@ -1166,6 +1444,6 @@ public partial class DownloadPage : UserControl
     {
         ReparseAllButton.IsEnabled = false;   // 请求在途时按住，下一次刷新再按状态回填
         DownloadListActions.ReparseAll();
-        Refresh();
+        RefreshNow();
     }
 }

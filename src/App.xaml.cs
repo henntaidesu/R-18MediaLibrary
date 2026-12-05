@@ -17,6 +17,9 @@ public partial class App : Application
         // 设置中开启了外部访问时，随程序启动内嵌 Web 服务
         if (AppConfig.WebEnabled)
             WebServer.StartFromConfig();
+        // 上次退出时还在排队「搜索可用下载连接」的自动下载占位行：解析队列只在内存里，重启后要重新排上
+        try { WebServer.ResumePendingAutoResolve(); }
+        catch (Exception ex) { Logger.Error(ex, "恢复自动下载解析队列"); }
         // 后台补齐 DLsite 社团头像（查过的社团不会再发请求）；查完会自己再 Kick 一次图床
         DlsiteMakerIcon.Kick();
         // 后台给还没有主页记录的 FANBOX 作家补上主页（FANBOX / pawchive 外链 + FANBOX 上的显示名）
