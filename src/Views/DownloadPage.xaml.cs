@@ -1420,7 +1420,7 @@ public partial class DownloadPage : UserControl
     private void ClearInvalidButton_Click(object sender, RoutedEventArgs e)
     {
         if (!InAppDialog.Confirm(this,
-                I18n.Tr("把含有失效链接（文件失效、网盘不支持、需会员等）的作品从下载列表移除？已下载的部分文件会一并删除；已入库的作品不受影响。"),
+                I18n.Tr("把下不完的作品（解析失败、源站无文件、无可用下载连接等）从下载列表移除？已下载的部分文件会一并删除；已入库的作品不受影响。想先重试暂时性失败的，请先点「全部重新解析」。"),
                 I18n.Tr("清除无效链接"), danger: true))
             return;
         DownloadListActions.ClearInvalid();

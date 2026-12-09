@@ -34,9 +34,9 @@ function renderDownloadSection() {
     if (!await uiConfirm('把所有「无可用下载连接」的作品从下载列表移除？（已入库的作品不受影响）', { okText: '清除', danger: true })) return;
     await apiPost('/api/clearnolink'); loadDownloads();
   };
-  // 清除无效链接：有分卷「链接本身失效」（文件失效 / 网盘不支持 / 需会员…）的作品整个移出列表，重新解析也救不回来
+  // 清除无效链接：下不完的作品整个移出列表——无可用下载连接、有失败分卷、或全部文件源站无（判定见 DownloadListActions.IsUndownloadable）
   const ci = el('button', 'icon-btn', '清除无效链接'); ci.onclick = async () => {
-    if (!await uiConfirm('把含有失效链接（文件失效、网盘不支持、需会员等）的作品从下载列表移除？已下载的部分文件会一并删除；已入库的作品不受影响。', { okText: '清除', danger: true })) return;
+    if (!await uiConfirm('把下不完的作品（解析失败、源站无文件、无可用下载连接等）从下载列表移除？已下载的部分文件会一并删除；已入库的作品不受影响。想先重试暂时性失败的，请先点「全部重新解析」。', { okText: '清除', danger: true })) return;
     await apiPost('/api/clearinvalid'); loadDownloads();
   };
   // 清空列表：唯一会删掉等待中任务的批量动作，红色 + 二次确认
