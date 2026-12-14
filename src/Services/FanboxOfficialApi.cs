@@ -167,6 +167,52 @@ public static class FanboxOfficialApi
         request.Headers.Referrer = new Uri(Referer);
     }
 
+    // 浏览器资料名 → 直接改走浏览器代发的截止时间。Cloudflare 盯上这台机器的出口 IP 后，HttpClient 的请求会一直被拦，
+    // 没必要每个请求都先撞一次验证页再转浏览器
+    private static readonly Dictionary<string, DateTime> BrowserUntil = new();
+    private static readonly TimeSpan BrowserStick = TimeSpan.FromMinutes(30);
+    private static readonly TimeSpan BrowserFetchTimeout = TimeSpan.FromSeconds(60);
+
+    private static bool IsHtml(string text) => text.TrimStart().StartsWith('<');
+
+    private static async Task<(int Status, string Text)> SendAsync(string url)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Get, url);
+        ApplyHeaders(request);
+        request.Headers.TryAddWithoutValidation("Accept", "application/json, text/plain, */*");
+        using var resp = await Client().SendAsync(request);
+        var text = await resp.Content.ReadAsStringAsync();
+        var status = (int)resp.StatusCode;
+        if (IsHtml(text))
+        {
+            var mitigated = resp.Headers.TryGetValues("cf-mitigated", out var m) ? "，cf-mitigated=" + string.Join(",", m) : "";
+            Logger.Error($"fanbox 返回的不是 JSON（HTTP {status}{mitigated}，多半被 Cloudflare 拦下）: {url}");
+        }
+        return (status, text);
+    }
+
+    /// <summary>
+    /// 被 Cloudflare 拦下时的退路：在该账号登录时用的浏览器资料里代发同一个请求（见 <see cref="LoginBrowser.FetchAsync"/>）。
+    /// HttpClient 过不了 Cloudflare 的 JS 验证，真浏览器能；浏览器资料里本来就是这个账号的登录态。
+    /// </summary>
+    private static async Task<(int Status, string Text)?> BrowserFetchAsync(string profile, string url)
+    {
+        if (profile.Length == 0 || System.Windows.Application.Current is not { } app)
+            return null;
+        if (LoginBrowser.CheckAvailable() is { } why)
+        {
+            Logger.Warning($"fanbox 无法改用浏览器访问：{why}");
+            return null;
+        }
+        var task = app.Dispatcher.InvokeAsync(() => LoginBrowser.FetchAsync(profile, Referer, url)).Task.Unwrap();
+        if (await Task.WhenAny(task, Task.Delay(BrowserFetchTimeout)) != task)
+        {
+            Logger.Warning($"fanbox 浏览器代发请求超时: {url}");
+            return null;
+        }
+        return await task;
+    }
+
     /// <summary>
     /// 取一个接口的 body。返回 (body, 错误文案, HTTP 状态码)；成功时错误为 null。
     /// 站点未登录时多回 401/403，被 Cloudflare 拦下时回一张 HTML 挑战页，两者要分开说。
@@ -175,18 +221,26 @@ public static class FanboxOfficialApi
     {
         try
         {
-            using var request = new HttpRequestMessage(HttpMethod.Get, url);
-            ApplyHeaders(request);
-            request.Headers.TryAddWithoutValidation("Accept", "application/json, text/plain, */*");
-            using var resp = await Client().SendAsync(request);
-            var text = await resp.Content.ReadAsStringAsync();
-            var status = (int)resp.StatusCode;
-            if (text.TrimStart().StartsWith('<'))
+            var profile = SiteAccounts.Active(AccountService.Fanbox)?.Profile ?? "";
+            bool sticky;
+            lock (BrowserUntil)
+                sticky = BrowserUntil.TryGetValue(profile, out var until) && DateTime.Now < until;
+            var (status, text) = sticky && await BrowserFetchAsync(profile, url) is { } hit ? hit : await SendAsync(url);
+            if (IsHtml(text) && await BrowserFetchAsync(profile, url) is { } viaBrowser)
             {
-                Logger.Error($"fanbox 返回的不是 JSON（HTTP {status}，多半被 Cloudflare 拦下）: {url}");
-                return (null, "被 fanbox 的防护网关拦下了（Cloudflare）：稍后再试，或检查代理", status);
+                (status, text) = viaBrowser;
+                if (!IsHtml(text))
+                {
+                    Logger.Info($"fanbox 接口被 Cloudflare 拦下，已改用账号浏览器访问（{BrowserStick.TotalMinutes} 分钟内直接走浏览器）");
+                    lock (BrowserUntil)
+                        BrowserUntil[profile] = DateTime.Now + BrowserStick;
+                }
             }
-            if (!resp.IsSuccessStatusCode)
+            if (IsHtml(text))
+                return (null, profile.Length > 0
+                    ? "被 fanbox 的防护网关拦下了（Cloudflare），改用账号浏览器访问也没通过：稍后再试，或检查代理"
+                    : "被 fanbox 的防护网关拦下了（Cloudflare）：该账号没有浏览器资料、无法改用浏览器访问，请到「账号访问」重新登录", status);
+            if (status is < 200 or > 299)
             {
                 Logger.Error($"fanbox 请求失败 HTTP {status}: {url}");
                 // 站点对「没登录 / 会话失效 / 作家或作品不存在」一律回 400 + {"error":"general_error"}，分不出是哪种
@@ -233,7 +287,7 @@ public static class FanboxOfficialApi
                 : error ?? "检测失败");
         var userId = PixivApi.UserIdFromSession(SiteAccounts.CookieValue(CookieHeader, "FANBOXSESSID"));
         var name = await PixivApi.GetUserNameAsync(userId) ?? userId;
-        var supporting = body.Value.ValueKind == JsonValueKind.Array ? body.Value.GetArrayLength() : 0;
+        var supporting = Items(body.Value).Count();
         return (true, name, $"登录有效（赞助中的作家 {supporting} 位）");
     }
 
@@ -324,14 +378,14 @@ public static class FanboxOfficialApi
     }
 
     /// <summary>
-    /// body 可能直接是数组，也可能把数组包一层（实测：作家搜索 { creators }、作品列表 { posts }、
-    /// 分页表 { pageUrls }，旧版接口用 { items }），几种都认。
+    /// body 可能直接是数组，也可能把数组包一层（实测：作家搜索 / 关注列表 { creators }、赞助列表 { plans }、
+    /// 作品列表 { posts }、分页表 { pageUrls }，旧版接口用 { items }），几种都认。
     /// </summary>
     private static IEnumerable<JsonElement> Items(JsonElement body)
     {
         if (body.ValueKind == JsonValueKind.Array)
             return body.EnumerateArray().ToList();
-        foreach (var key in new[] { "items", "creators", "posts", "pageUrls" })
+        foreach (var key in new[] { "items", "creators", "plans", "posts", "pageUrls" })
             if (body.ValueKind == JsonValueKind.Object && body.TryGetProperty(key, out var arr) &&
                 arr.ValueKind == JsonValueKind.Array)
                 return arr.EnumerateArray().ToList();

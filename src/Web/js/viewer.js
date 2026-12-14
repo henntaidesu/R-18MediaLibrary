@@ -50,17 +50,26 @@ async function drawFiles(host, ctx, label) {
     if (gen !== renderGen) return;   // 已离开本页：别再重置缩略图队列、把旧作品的文件画进来
     if (d.error) { host.innerHTML = ''; host.appendChild(el('div', 'empty', d.error)); return; }
     nodes = d.nodes || [];
+    if (ctx.rel) nodes = findDirNode(nodes, ctx.rel)?.children || [];   // 子文件夹页（从地址栏恢复 / 生成视频后刷新）：取回自己那一层
   }
   ctx.nodes = nodes;   // 缓存：切换视图无需重新请求
   host.innerHTML = '';
+  if (ctx.pick) { drawImagePicker(host, ctx, label); return; }
   // 视图切换栏：缩略图 / 文件列表
   const bar = el('div', label ? 'toolbar inline dfiles-bar' : 'toolbar');
   if (label) bar.appendChild(el('span', 'dfiles-title', label));
+  // 本层有图片才给「图片转视频」：进入选图模式
+  if (nodes.some(isImgNode)) {
+    const vb = el('button', 'icon-btn', '🎞 AI 生成视频');
+    vb.onclick = () => { ctx.pick = new Set(); drawFiles(host, ctx, label); };
+    bar.appendChild(vb);
+  }
   const tb = el('button', 'icon-btn' + (fileViewMode === 'thumb' ? ' primary' : ''), '▦ 缩略图');
   const lb = el('button', 'icon-btn' + (fileViewMode === 'list' ? ' primary' : ''), '☰ 文件列表');
   tb.onclick = () => { if (fileViewMode !== 'thumb') { fileViewMode = 'thumb'; drawFiles(host, ctx, label); } };
   lb.onclick = () => { if (fileViewMode !== 'list') { fileViewMode = 'list'; drawFiles(host, ctx, label); } };
   bar.append(tb, lb); host.appendChild(bar);
+  host.appendChild(imageVideoJobs(host, ctx, label));
   if (!nodes.length) { host.appendChild(el('div', 'empty', '此文件夹为空')); return; }
   if (fileViewMode === 'list') host.appendChild(drawFileTree(nodes, ctx.id));
   else drawFileGrid(nodes, ctx.id, host);   // 缩略图网格自行分批填充到 host
@@ -121,7 +130,7 @@ function drawFileGrid(nodes, id, host) {
     if (n.dir) {
       thumb.appendChild(el('div', 'big', '📁'));
       thumb.appendChild(el('div', 'fcount', `${(n.children || []).length} 项`));
-      card.onclick = () => pushView('files', { id, name: n.name, nodes: n.children || [] });
+      card.onclick = () => pushView('files', { id, name: n.name, nodes: n.children || [], rel: n.rel });
     } else if (IMG_EXTS.includes(ext)) {
       const img = el('img'); thumb.appendChild(img);
       thumbQueue.add(img, thumbUrl(id, n.rel));
@@ -148,6 +157,130 @@ function drawFileGrid(nodes, id, host) {
   const grid = el('div', 'fgrid'); host.appendChild(grid);
   thumbQueue.reset();
   lazyGridFill(grid, nodes, makeCard);   // 分批渲染缩略图卡片（图片多时避免一次性建 DOM/加载）
+}
+// ========== AI 生成视频 ==========
+// 选中本层的一组图片（按文件名顺序），相邻两张作首尾帧，由 ComfyUI 上的 Wan2.2 逐段补出动作、拼成一个 MP4，
+// 存回同一文件夹（服务端 ImageVideoService + ComfyUiClient）。
+const isImgNode = n => !n.dir && IMG_EXTS.includes((n.ext || '').toLowerCase());
+// 选图模式：只列本层图片，点卡片选中/取消，Shift+点击连选一段
+function drawImagePicker(host, ctx, label) {
+  const imgs = ctx.nodes.filter(isImgNode);
+  const pick = ctx.pick;
+  const bar = el('div', label ? 'toolbar inline dfiles-bar' : 'toolbar');
+  bar.appendChild(el('span', 'dfiles-title', 'AI 生成视频：选择图片'));
+  const cnt = el('span', 'i2v-count');
+  const all = el('button', 'icon-btn', '全选');
+  const none = el('button', 'icon-btn', '清空');
+  const go = el('button', 'icon-btn primary', '🎞 生成视频');
+  const cancel = el('button', 'icon-btn', '取消');
+  bar.append(cnt, all, none, go, cancel); host.appendChild(bar);
+  host.appendChild(el('div', 'i2v-tip', '至少选两张：按文件名顺序，相邻两张分别作为一段的首帧和尾帧，由 AI 补出中间的动作。Shift + 点击可连选一段。'));
+  const grid = el('div', 'fgrid'); host.appendChild(grid);
+  const cards = [];
+  const sync = () => {
+    cnt.textContent = `已选 ${pick.size} / ${imgs.length} 张`;
+    go.disabled = pick.size < 2;
+    cards.forEach(c => c.classList.toggle('picked', pick.has(c.dataset.rel)));
+  };
+  let last = -1;
+  const makeCard = (n) => {
+    const i = imgs.indexOf(n);
+    const card = el('div', 'fcard'); card.dataset.rel = n.rel;
+    const thumb = el('div', 'fthumb');
+    const img = el('img'); thumb.appendChild(img); thumbQueue.add(img, thumbUrl(ctx.id, n.rel));
+    thumb.appendChild(el('div', 'fpick', '✓'));
+    card.onclick = (e) => {
+      if (e.shiftKey && last >= 0) {
+        const on = !pick.has(n.rel);
+        for (let k = Math.min(last, i); k <= Math.max(last, i); k++) on ? pick.add(imgs[k].rel) : pick.delete(imgs[k].rel);
+      } else if (pick.has(n.rel)) pick.delete(n.rel); else pick.add(n.rel);
+      last = i; sync();
+    };
+    card.append(thumb, el('div', 'fname', n.name));
+    cards.push(card);
+    card.classList.toggle('picked', pick.has(n.rel));
+    return card;
+  };
+  all.onclick = () => { imgs.forEach(n => pick.add(n.rel)); sync(); };
+  none.onclick = () => { pick.clear(); sync(); };
+  cancel.onclick = () => { ctx.pick = null; drawFiles(host, ctx, label); };
+  go.onclick = async () => {
+    const files = imgs.filter(n => pick.has(n.rel)).map(n => n.rel);
+    if (files.length < 2) return;
+    const v = await uiForm({
+      title: 'AI 生成视频', okText: '开始生成',
+      message: `共 ${files.length} 张、${files.length - 1} 段（首尾相接再多一段）。由 ComfyUI 上的 Wan2.2 逐段生成，每段约需几分钟，完成后保存在图片所在的文件夹。`,
+      fields: [
+        { key: 'name', label: '文件名', value: ctx.name || ctx.id },
+        { key: 'prompt', label: '动作描述（提示词，留空用默认）', value: '', multiline: 3, placeholder: '例：女孩慢慢转头看向镜头，脸红，头发随动作飘动，镜头固定' },
+        { key: 'seconds', label: '每段时长', value: '3', options: [
+          { value: 2, label: '2 秒' }, { value: 3, label: '3 秒' }, { value: 4, label: '4 秒' }, { value: 5, label: '5 秒' }] },
+        { key: 'resolution', label: '分辨率', value: '480', options: [
+          { value: 480, label: '480p（快）' }, { value: 720, label: '720p（约慢 2.5 倍）' }] },
+        { key: 'loop', label: '首尾相接', value: '0', options: [
+          { value: '0', label: '否' }, { value: '1', label: '是（最后一张再过渡回第一张，可循环播放）' }] },
+      ],
+    });
+    if (!v) return;
+    let r; try { r = await apiPost('/api/img2video', { id: ctx.id, files, name: v.name, prompt: v.prompt, seconds: +v.seconds, resolution: +v.resolution, loop: v.loop === '1' }); } catch (e) { return; }
+    if (!r.ok) { await uiAlert('无法生成：' + (r.message || '')); return; }
+    (ctx.i2vWatch ||= new Set()).add(r.job.id);   // 编码可能在第一次轮询前就完成：记下来，完成时照样刷新文件
+    ctx.pick = null; drawFiles(host, ctx, label);
+  };
+  thumbQueue.reset();
+  lazyGridFill(grid, imgs, makeCard);
+  sync();
+}
+// 转换任务进度条：有进行中的任务就每 1.5 秒刷新；本页看着的任务完成后重新拉文件树，新视频随即出现
+function imageVideoJobs(host, ctx, label) {
+  const box = el('div', 'i2v-jobs');
+  const seen = new Map();
+  visiblePoll(async () => {
+    const d = await api('/api/img2video/jobs?id=' + enc(ctx.id));
+    if (!box.isConnected) return false;   // 已离开本页 / 已重画（首轮发请求时 box 还没挂进页面，故先请求再判断）
+    box.innerHTML = '';
+    let running = false, finished = false;
+    for (const j of d.jobs || []) {
+      const active = j.state === 'queued' || j.state === 'running';
+      running ||= active;
+      if (j.state === 'done' && (seen.get(j.id) || ctx.i2vWatch?.delete(j.id))) finished = true;
+      seen.set(j.id, active);
+      const row = el('div', 'i2v-job ' + j.state);
+      const txt = j.state === 'queued' ? '排队中…'
+        : j.state === 'running' ? `${j.stage || '生成中'}（已完成 ${j.done} / ${j.total} 段）`
+        : j.state === 'done' ? '✓ 已生成' : j.state === 'cancelled' ? '已取消' : '✗ 失败：' + (j.error || '');
+      row.append(el('span', 'i2v-name', '🎞 ' + j.name), el('span', 'i2v-state', txt));
+      if (active) {
+        const cb = el('button', 'mini danger', '取消');
+        cb.onclick = async () => {
+          if (!await uiConfirm('取消生成「' + j.name + '」？已生成的部分会丢弃。', { danger: true })) return;
+          try { await apiPost('/api/img2video/cancel', { job: j.id }); } catch (e) { }
+        };
+        row.appendChild(cb);
+        const bar = el('div', 'i2v-bar'), fill = el('div');
+        fill.style.width = (j.total ? Math.round(j.done * 100 / j.total) : 0) + '%';
+        bar.appendChild(fill); row.appendChild(bar);
+      }
+      box.appendChild(row);
+    }
+    if (finished) { refreshFileNodes(host, ctx, label); return false; }
+    return running;   // 没有进行中的任务就不再轮询
+  }, 2000);
+  return box;
+}
+// /api/files 只给整棵树：按 rel 找子文件夹节点
+function findDirNode(nodes, rel) {
+  for (const n of nodes || []) {
+    if (!n.dir) continue;
+    if (n.rel === rel) return n;
+    const r = findDirNode(n.children, rel); if (r) return r;
+  }
+  return null;
+}
+// 视频生成后重新拉文件树（drawFiles 在 nodes 为空时会重新请求，子文件夹按 ctx.rel 取回自己那一层）
+function refreshFileNodes(host, ctx, label) {
+  if (!host.isConnected) return;
+  ctx.nodes = null; drawFiles(host, ctx, label);
 }
 // 缩略图按文件顺序加载：浏览器对同时发出的请求谁先回谁先显示，整墙会东一张西一张地冒出来。
 // 这里按卡片顺序发请求（同时最多 THUMB_PARALLEL 张，不至于退化成一张张串行地慢），
@@ -177,10 +310,12 @@ const thumbQueue = {
   },
 };
 // ---------- 视频播放队列 ----------
-let videoQueue = [], videoIndex = -1;
+// 同看图一样算一层历史：返回手势（popstate，见 core.js）只关掉视频；✕ / 点空白经 history.back() 关闭，不残留历史层级。
+let videoQueue = [], videoIndex = -1, videoOpen = false;
 function playVideoQueue(queue, index) {
   videoQueue = queue || []; videoIndex = index;
   if (!videoQueue.length) return;
+  if (!videoOpen) { videoOpen = true; history.pushState({ nav: true, vid: true }, ''); }
   $('videoOverlay').classList.add('show');
   playVideoAt(index);
 }
@@ -196,6 +331,12 @@ function playVideoAt(i) {
 function videoPrev() { if (videoIndex > 0) playVideoAt(videoIndex - 1); }
 function videoNext() { if (videoIndex < videoQueue.length - 1) playVideoAt(videoIndex + 1); }   // 到队尾即停
 function closeVideo() {
+  if (!videoOpen) return;
+  if (history.state && history.state.vid) history.back(); else hideVideo();   // 由 popstate 再调 hideVideo()
+}
+// 只停播放、收起覆盖层，不动历史（popstate 与切换分区时用）
+function hideVideo() {
+  videoOpen = false;
   const v = $('vplayer'); v.pause(); v.removeAttribute('src'); v.load();
   $('videoOverlay').classList.remove('show'); videoQueue = []; videoIndex = -1;
 }

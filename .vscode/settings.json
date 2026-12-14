@@ -1,4 +1,6 @@
 {
-    "python-envs.defaultEnvManager": "ms-python.python:conda",
-    "python-envs.defaultPackageManager": "ms-python.python:conda"
+    // C# 项目：不让 Python 扩展在终端里自动激活 conda
+    "python.terminal.activateEnvironment": false,
+    "python-envs.terminal.autoActivationType": "off",
+    "dotnet.defaultSolution": "src/R-18MediaLibrary.slnx"
 }

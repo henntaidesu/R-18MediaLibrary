@@ -16,24 +16,30 @@
             <Grid>
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="Auto" />
                     <ColumnDefinition Width="*" />
                     <ColumnDefinition Width="Auto" />
                     <ColumnDefinition Width="Auto" />
                     <ColumnDefinition Width="Auto" />
                     <ColumnDefinition Width="Auto" />
                     <ColumnDefinition Width="Auto" />
-                    <ColumnDefinition Width="Auto" />
-                    <ColumnDefinition Width="Auto" />
-                    <ColumnDefinition Width="Auto" />
-                    <ColumnDefinition Width="Auto" />
                 </Grid.ColumnDefinitions>
-                <ComboBox x:Name="SourceBox" MinWidth="104" Margin="0,0,8,0" VerticalContentAlignment="Center"
+                <!-- 返回按钮一律放在工具栏最左（对齐 Web search.js）：各来源的返回互斥显示，同一时刻至多一颗 -->
+                <StackPanel Orientation="Horizontal">
+                    <Button x:Name="BackButton" Margin="0,0,8,0" Visibility="Collapsed"
+                            Click="BackButton_Click" Content="← 返回结果" />
+                    <Button x:Name="FanboxBackButton" Margin="0,0,8,0"
+                            Visibility="Collapsed" Click="FanboxBack_Click" Content="返回" />
+                    <Button x:Name="EhentaiBackButton" Margin="0,0,8,0"
+                            Visibility="Collapsed" Click="EhentaiBack_Click" Content="← 返回搜索结果" />
+                    <Button x:Name="PixivBackButton" Margin="0,0,8,0"
+                            Visibility="Collapsed" Click="PixivBack_Click" Content="返回" />
+                </StackPanel>
+                <ComboBox x:Name="SourceBox" Grid.Column="1" MinWidth="104" Margin="0,0,8,0" VerticalContentAlignment="Center"
                           SelectionChanged="SourceBox_SelectionChanged" />
-                <TextBox x:Name="InputBox" Grid.Column="1" FontSize="14" KeyDown="InputBox_KeyDown" />
-                <Button x:Name="SearchButton" Grid.Column="2" Margin="8,0,0,0"
+                <TextBox x:Name="InputBox" Grid.Column="2" FontSize="14" KeyDown="InputBox_KeyDown" />
+                <Button x:Name="SearchButton" Grid.Column="3" Margin="8,0,0,0"
                         Style="{StaticResource AccentButton}" Click="SearchButton_Click" Content="查询" />
-                <Button x:Name="BackButton" Grid.Column="3" Margin="8,0,0,0" Visibility="Collapsed"
-                        Click="BackButton_Click" Content="← 返回结果" />
                 <!-- 社团作品网格专属：自动下载开关 + 社团监控（目录列表不是社团，只显示前者） -->
                 <StackPanel Grid.Column="4" Orientation="Horizontal">
                     <Button x:Name="AutoDownloadButton" Margin="8,0,0,0"
@@ -41,24 +47,18 @@
                     <Button x:Name="DlsiteWatchButton" Margin="8,0,0,0"
                             Visibility="Collapsed" Click="DlsiteWatch_Click" Content="+ 监控社团" />
                 </StackPanel>
-                <!-- FANBOX 详情页的「下载」：排在 查询 与 返回 之间（详情页自己不再另起一条操作条） -->
+                <!-- FANBOX 详情页的「下载」：排在 查询 之后（详情页自己不再另起一条操作条） -->
                 <Button x:Name="FanboxDownloadButton" Grid.Column="5" Margin="8,0,0,0"
                         Visibility="Collapsed" Style="{StaticResource AccentButton}"
                         Click="FanboxDownload_Click" Content="下载" />
-                <Button x:Name="FanboxBackButton" Grid.Column="6" Margin="8,0,0,0"
-                        Visibility="Collapsed" Click="FanboxBack_Click" Content="返回" />
-                <!-- 作家监控的列表与间隔在「系统设置 → FANBOX 作家监控」里管，这里不再放入口；
+                <!-- 作家监控的列表与间隔在「作品监控」页里管，这里不再放入口；
                      添加监控仍在作家主页的选择条上（「+ 监控作家」） -->
-                <Button x:Name="EhentaiBackButton" Grid.Column="7" Margin="8,0,0,0"
-                        Visibility="Collapsed" Click="EhentaiBack_Click" Content="← 返回搜索结果" />
-                <!-- pixiv 详情页的「下载 / 返回」：与 FANBOX 同样常驻工具栏（详情页不另起操作条） -->
-                <Button x:Name="PixivDownloadButton" Grid.Column="8" Margin="8,0,0,0"
+                <!-- pixiv 详情页的「下载」：与 FANBOX 同样常驻工具栏（详情页不另起操作条） -->
+                <Button x:Name="PixivDownloadButton" Grid.Column="6" Margin="8,0,0,0"
                         Visibility="Collapsed" Style="{StaticResource AccentButton}"
                         Click="PixivDownload_Click" Content="下载" />
-                <Button x:Name="PixivBackButton" Grid.Column="9" Margin="8,0,0,0"
-                        Visibility="Collapsed" Click="PixivBack_Click" Content="返回" />
                 <!-- ? 使用帮助（Web 工具栏末尾的 helpButton），按当前来源打开对应章节；按钮由代码挂上 -->
-                <ContentControl x:Name="HelpSlot" Grid.Column="10" Margin="8,0,0,0" VerticalAlignment="Center" />
+                <ContentControl x:Name="HelpSlot" Grid.Column="7" Margin="8,0,0,0" VerticalAlignment="Center" />
             </Grid>
         </Border>
 

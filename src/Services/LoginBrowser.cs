@@ -411,6 +411,113 @@ public static class LoginBrowser
         }
     }
 
+    // ---------- 后台：用账号的浏览器代发接口请求 ----------
+
+    // 资料名 → 停在站点页面上的不显示浏览器。接口请求是一批批来的（作家主页一次 6 个），每个都重开浏览器、
+    // 重过一遍 Cloudflare 太慢，故留着复用，闲置 FetchIdleClose 后关掉
+    private sealed record FetchHost(Task<CoreWebView2Controller> Ready, DispatcherTimer Idle);
+    private static readonly Dictionary<string, FetchHost> FetchHosts = new();
+    private static readonly TimeSpan FetchIdleClose = TimeSpan.FromMinutes(3);
+
+    /// <summary>
+    /// 在某账号的浏览器资料里先打开 <paramref name="pageUrl"/>（真浏览器能自动过 Cloudflare 的 JS 验证，HttpClient 不能），
+    /// 再在页面里用 fetch 请求 <paramref name="url"/>（带上浏览器自己的 cookie），返回 (状态码, 正文)。
+    /// 浏览器起不来、页面一直停在验证页或脚本出错时返回 null。UI 线程上调用。
+    /// </summary>
+    public static async Task<(int Status, string Text)?> FetchAsync(string profile, string pageUrl, string url)
+    {
+        if (profile.Length == 0)
+            return null;
+        if (!FetchHosts.TryGetValue(profile, out var host) || host.Ready.IsFaulted || host.Ready.IsCanceled)
+        {
+            CloseFetchHost(profile);
+            var idle = new DispatcherTimer { Interval = FetchIdleClose };
+            idle.Tick += (_, _) => CloseFetchHost(profile);
+            host = new FetchHost(OpenFetchPageAsync(profile, pageUrl), idle);
+            FetchHosts[profile] = host;
+        }
+        host.Idle.Stop();
+        try
+        {
+            var core = (await host.Ready).CoreWebView2;
+            var script = "(async () => { const r = await fetch(" + JsonSerializer.Serialize(url) +
+                         ", { credentials: 'include', headers: { Accept: 'application/json, text/plain, */*' } });" +
+                         " return { s: r.status, t: await r.text() }; })()";
+            // ExecuteScriptAsync 不等 Promise，故走 DevTools 的 Runtime.evaluate（awaitPromise）
+            var json = await core.CallDevToolsProtocolMethodAsync("Runtime.evaluate",
+                JsonSerializer.Serialize(new { expression = script, awaitPromise = true, returnByValue = true }));
+            using var doc = JsonDocument.Parse(json);
+            if (doc.RootElement.TryGetProperty("result", out var result) &&
+                result.TryGetProperty("value", out var value) && value.ValueKind == JsonValueKind.Object &&
+                value.TryGetProperty("s", out var s) && value.TryGetProperty("t", out var t))
+                return (s.GetInt32(), t.GetString() ?? "");
+            Logger.Warning($"浏览器代发请求失败：{json[..Math.Min(300, json.Length)]} ({url})");
+            return null;
+        }
+        catch (Exception e)
+        {
+            Logger.Warning($"浏览器代发请求失败：{e.Message} ({url})");
+            CloseFetchHost(profile);
+            return null;
+        }
+        finally
+        {
+            if (FetchHosts.TryGetValue(profile, out var current) && current == host)
+                host.Idle.Start();
+        }
+    }
+
+    private static async Task<CoreWebView2Controller> OpenFetchPageAsync(string profile, string pageUrl)
+    {
+        var controller = await HiddenControllerAsync(profile);
+        try
+        {
+            // 同 FreeHostDownloader：让页面当自己在前台，验证脚本在隐藏页里可能不跑或变慢
+            controller.Bounds = new System.Drawing.Rectangle(0, 0, 1280, 900);
+            controller.IsVisible = true;
+            var core = controller.CoreWebView2;
+            core.Settings.AreDefaultScriptDialogsEnabled = false;
+            core.NewWindowRequested += (_, e) => e.Handled = true;
+            await NavigateAsync(core, pageUrl);
+            // Cloudflare 验证页带 window._cf_chl_opt，验证通过后自己跳回原页面；最多等 30 秒
+            var host = new Uri(pageUrl).Host;
+            for (var i = 0; i < 30; i++)
+            {
+                var state = JsonSerializer.Deserialize<string>(await core.ExecuteScriptAsync(
+                    "location.host + '|' + (window._cf_chl_opt ? 'challenge' : 'ok')")) ?? "";
+                if (state == host + "|ok")
+                    return controller;
+                await Task.Delay(1000);
+            }
+            throw new TimeoutException("页面一直停在 Cloudflare 验证页");
+        }
+        catch
+        {
+            controller.Close();
+            throw;
+        }
+    }
+
+    private static void CloseFetchHost(string profile)
+    {
+        if (!FetchHosts.Remove(profile, out var host))
+            return;
+        host.Idle.Stop();
+        _ = CloseWhenReadyAsync(host.Ready);
+    }
+
+    private static async Task CloseWhenReadyAsync(Task<CoreWebView2Controller> ready)
+    {
+        try
+        {
+            (await ready).Close();
+        }
+        catch (Exception)
+        {
+            // 没开起来的不用关
+        }
+    }
+
     /// <summary>
     /// 删掉某个账号的浏览器资料（任意线程可调）：账号退出登录、或被同号的新登录取代时调用，
     /// 免得旧资料里的登录态留在盘上。删除在该资料的浏览器全部关闭后由运行时完成。
@@ -421,6 +528,8 @@ public static class LoginBrowser
             return;
         app.Dispatcher.InvokeAsync(async () =>
         {
+            // 代发请求的浏览器还开着的话资料删不掉（要等该资料的浏览器全部关闭）
+            CloseFetchHost(profile);
             CoreWebView2Controller? controller = null;
             try
             {

@@ -14,8 +14,8 @@
 <div class="main-wrap">
   <header>
     <div id="topbar" class="topbar">
-      <button id="menuBtn" class="icon-btn" onclick="toggleDrawer()" title="目录" aria-label="目录">☰ 目录</button>
       <button id="back" class="icon-btn" hidden>← 返回</button>
+      <button id="menuBtn" class="icon-btn" onclick="toggleDrawer()" title="目录" aria-label="目录">☰ 目录</button>
       <span id="title" class="title">媒体库</span>
       <input id="search" class="grow" type="search" placeholder="搜索 RJ号 / 作品名 / 社团" autocomplete="off" hidden>
       <button id="libToggle" class="icon-btn" hidden></button>
@@ -59,10 +59,10 @@
 
 <div id="videoOverlay" class="voverlay">
   <div class="vtop">
+    <button class="icon-btn" onclick="closeVideo()">✕ 关闭</button>
     <button class="icon-btn" id="vprev" onclick="videoPrev()">‹ 上一个</button>
     <button class="icon-btn" id="vnext" onclick="videoNext()">下一个 ›</button>
     <span id="vtitle" class="vtitle"></span>
-    <button class="icon-btn" onclick="closeVideo()">✕ 关闭</button>
   </div>
   <video id="vplayer" controls playsinline></video>
 </div>
@@ -70,13 +70,13 @@
 <!-- 远程串流：作品里的 Windows 程序在电脑上运行，画面传到这里操作（stream.js） -->
 <div id="streamOverlay" class="soverlay">
   <div class="vtop">
+    <button class="icon-btn" onclick="GS.close()">✕ 关闭</button>
     <span id="stitle" class="vtitle"></span>
     <button class="icon-btn" id="saudio" onclick="GS.toggleAudio()">🔇 声音</button>
     <button class="icon-btn" id="skeys" onclick="GS.toggleKeys()">⌨ 按键</button>
     <button class="icon-btn" onclick="GS.typeText()">Aa 输入文字</button>
     <button class="icon-btn" onclick="GS.fullscreen()">⛶ 全屏</button>
     <button class="icon-btn danger" id="squit" onclick="GS.quit()">⏻ 结束程序</button>
-    <button class="icon-btn" onclick="GS.close()">✕ 关闭</button>
   </div>
   <div id="sstage" class="sstage"><canvas id="scanvas"></canvas><div id="smsg" class="smsg"></div></div>
   <div id="spad" class="spad"></div>

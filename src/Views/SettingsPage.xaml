@@ -295,6 +295,21 @@
                 </StackPanel>
             </GroupBox>
 
+            <!-- AI 生成视频（作品文件页「🎞 AI 生成视频」用的 ComfyUI；桌面独有：地址决定作品图片发往哪里，Web 设置页不暴露） -->
+            <GroupBox x:Name="ComfyGroup" Header="AI 生成视频">
+                <StackPanel>
+                    <DockPanel Margin="0,5">
+                        <TextBlock x:Name="ComfyUrlLabel" Text="ComfyUI 地址" Style="{StaticResource FieldLabel}"
+                                   DockPanel.Dock="Left" />
+                        <Button x:Name="ComfyTestButton" Content="测试连接" Margin="8,0,0,0"
+                                DockPanel.Dock="Right" Click="ComfyTestButton_Click" />
+                        <TextBox x:Name="ComfyUrlBox" LostFocus="ComfyUrlBox_LostFocus" />
+                    </DockPanel>
+                    <TextBlock x:Name="ComfyStatusLabel" Margin="0,6,0,0"
+                               Foreground="{StaticResource CaptionBrush}" TextWrapping="Wrap" />
+                </StackPanel>
+            </GroupBox>
+
             <!-- 外部访问 -->
             <GroupBox x:Name="WebGroup" Header="外部访问">
                 <StackPanel>

@@ -61,7 +61,7 @@
   .layout-desktop #menuBtn { display: none !important; }
   .layout-desktop .abar { left: var(--nav-w); }
 
-  /* 移动端（iOS/Android 手机）：侧栏改为左侧抽屉，顶部左侧目录键、返回键移到右侧 */
+  /* 移动端（iOS/Android 手机）：侧栏改为左侧抽屉，顶栏最左是返回键（有可返回的层级时），其后是目录键 */
   .layout-mobile .nav { width: 264px; transform: translateX(-100%);
                         transition: transform .22s ease; z-index: 60; box-shadow: 2px 0 18px rgba(0,0,0,.55); }
   .layout-mobile .nav.open { transform: translateX(0); }
@@ -493,6 +493,22 @@
   .fgrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(max(150px, (100% - 90px) / 10), 1fr)); gap: 10px; }
   .fcard { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; overflow: hidden; cursor: pointer; }
   .fcard:hover { border-color: var(--accent-dim); }
+  .fcard.picked { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent) inset; }
+  .fthumb .fpick { position: absolute; left: 6px; top: 6px; width: 22px; height: 22px; border-radius: 50%;
+    background: rgba(0,0,0,.55); border: 1px solid rgba(255,255,255,.5); color: transparent;
+    display: flex; align-items: center; justify-content: center; font-size: 13px; font-weight: 700; }
+  .fcard.picked .fpick { background: var(--accent-dim); border-color: var(--accent); color: #fff; }
+  .i2v-tip { color: var(--muted); font-size: 12px; margin: -4px 0 10px; }
+  .i2v-count { color: var(--muted); font-size: 13px; }
+  .i2v-jobs:empty { display: none; }
+  .i2v-jobs { display: flex; flex-direction: column; gap: 6px; margin-bottom: 10px; }
+  .i2v-job { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; padding: 8px 12px;
+    background: var(--surface); border: 1px solid var(--line); border-radius: 8px; font-size: 13px; }
+  .i2v-job .i2v-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .i2v-job.done .i2v-state { color: #7bd88f; }
+  .i2v-job.error .i2v-state { color: #ff7a7a; }
+  .i2v-job .i2v-bar { flex-basis: 100%; height: 4px; background: var(--surface2); border-radius: 2px; overflow: hidden; }
+  .i2v-job .i2v-bar > div { height: 100%; background: var(--accent); transition: width .3s; }
   .fthumb { width: 100%; aspect-ratio: 1 / 1; background: #15151a; position: relative;
             display: flex; align-items: center; justify-content: center; }
   .fthumb img { width: 100%; height: 100%; object-fit: cover; display: block; }

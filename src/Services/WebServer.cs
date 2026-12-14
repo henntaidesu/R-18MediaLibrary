@@ -492,6 +492,9 @@ public static class WebServer
                 case "/api/files": ApiFiles(stream, req); break;
                 case "/api/file": ApiFile(stream, req); break;
                 case "/api/runexe": ApiRunExe(stream, req); break;
+                case "/api/img2video": ApiImageToVideo(stream, req); break;
+                case "/api/img2video/jobs": ApiImageVideoJobs(stream, req); break;
+                case "/api/img2video/cancel": ApiImageVideoCancel(stream, req); break;
                 case "/api/stream": await ApiStreamAsync(stream, req); break;
                 // 搜索
                 case "/api/search": await ApiSearchAsync(stream, req); break;
@@ -597,6 +600,7 @@ public static class WebServer
     private static readonly HashSet<string> WriteRoutes =
     [
         "/api/makeralias", "/api/makersettings", "/api/toggle", "/api/movework", "/api/delwork", "/api/runexe",
+        "/api/img2video", "/api/img2video/cancel",
         "/api/enqueue", "/api/autodownload", "/api/combine", "/api/checkhost",
         "/api/engine", "/api/reparse", "/api/reparseall", "/api/pausework", "/api/resumework",
         "/api/deletework", "/api/research", "/api/clearall", "/api/clearnolink", "/api/clearinvalid", "/api/mark", "/api/dislike",
@@ -1693,6 +1697,105 @@ public static class WebServer
             WriteJson(stream, 200, new { ok = false, message = e.Message });
         }
     }
+
+    /// <summary>
+    /// AI 生成视频：把作品文件夹里同一文件夹下选中的一组图片（相邻两张为首尾帧）交给 ComfyUI 上的 Wan2.2 逐段生成，
+    /// 拼成一个 MP4 存回那个文件夹（<see cref="ImageVideoService"/>）。
+    /// 路径校验同 ApiFile：必须落在作品文件夹内、不经过联接点；只收图片，且必须同在一个文件夹。
+    /// </summary>
+    private static void ApiImageToVideo(NetworkStream stream, Request req)
+    {
+        string id, name, prompt;
+        List<string> rels = [];
+        double seconds;
+        int resolution;
+        bool loop;
+        try
+        {
+            using var doc = JsonDocument.Parse(Encoding.UTF8.GetString(req.Body));
+            var r = doc.RootElement;
+            id = r.TryGetProperty("id", out var v) ? v.GetString() ?? "" : "";
+            name = r.TryGetProperty("name", out v) ? v.GetString() ?? "" : "";
+            if (r.TryGetProperty("files", out v) && v.ValueKind == JsonValueKind.Array)
+                foreach (var f in v.EnumerateArray())
+                    if (f.GetString() is { Length: > 0 } s)
+                        rels.Add(s);
+            prompt = r.TryGetProperty("prompt", out v) ? v.GetString() ?? "" : "";
+            seconds = r.TryGetProperty("seconds", out v) && v.TryGetDouble(out var d) ? d : 3;
+            resolution = r.TryGetProperty("resolution", out v) && v.TryGetInt32(out var m) ? m : 480;
+            loop = r.TryGetProperty("loop", out v) && v.ValueKind == JsonValueKind.True;
+        }
+        catch (JsonException)
+        {
+            WriteJson(stream, 400, new { ok = false, message = "参数错误" });
+            return;
+        }
+        if (rels.Count < 2 || rels.Count > ImageVideoService.MaxImages)
+        {
+            WriteJson(stream, 200, new { ok = false, message = rels.Count < 2 ? "至少选两张图片（相邻两张生成一段）" : $"一次最多 {ImageVideoService.MaxImages} 张" });
+            return;
+        }
+        seconds = Math.Clamp(double.IsFinite(seconds) ? seconds : 3, 1, 7.5);
+        if (prompt.Length > 2000)
+            prompt = prompt[..2000];
+        var folder = Db.Scalar("SELECT \"folder\" FROM \"works\" WHERE \"work_id\" = @w", ("@w", id)) as string;
+        if (folder == null || !IsLocalFolderPath(folder) || !Directory.Exists(folder))
+        {
+            WriteJson(stream, 404, new { ok = false, message = "作品文件夹不存在" });
+            return;
+        }
+        var root = Path.GetFullPath(folder);
+        var fulls = new List<string>();
+        foreach (var rel in rels.Distinct())
+        {
+            string full;
+            try { full = Path.GetFullPath(Path.Combine(root, rel)); }
+            catch (Exception) { full = ""; }
+            if (!full.StartsWith(root + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase) ||
+                !ImageVideoService.ImageExts.Contains(Path.GetExtension(full).ToLowerInvariant()) ||
+                !File.Exists(full) || PathCrossesReparsePoint(root, full))
+            {
+                WriteJson(stream, 200, new { ok = false, message = "找不到图片：" + rel });
+                return;
+            }
+            fulls.Add(full);
+        }
+        if (fulls.Select(Path.GetDirectoryName).Distinct(StringComparer.OrdinalIgnoreCase).Count() > 1)
+        {
+            WriteJson(stream, 200, new { ok = false, message = "只能选同一个文件夹里的图片" });
+            return;
+        }
+        var job = ImageVideoService.Start(id, fulls, new ImageVideoOptions(prompt, resolution >= 720 ? 720 : 480, seconds, loop), name);
+        WriteJson(stream, 200, new { ok = true, job = ImageVideoJobJson(job, root) });
+    }
+
+    /// <summary>取消一个生成任务。</summary>
+    private static void ApiImageVideoCancel(NetworkStream stream, Request req)
+    {
+        var job = ReadStringField(req.Body, "job");
+        WriteJson(stream, 200, new { ok = ImageVideoService.Cancel(job) });
+    }
+
+    /// <summary>某个作品的 AI 生成视频任务（进行中与 30 分钟内结束的）。</summary>
+    private static void ApiImageVideoJobs(NetworkStream stream, Request req)
+    {
+        var id = req.Query.GetValueOrDefault("id") ?? "";
+        var folder = Db.Scalar("SELECT \"folder\" FROM \"works\" WHERE \"work_id\" = @w", ("@w", id)) as string;
+        var root = folder == null ? "" : Path.GetFullPath(folder);
+        WriteJson(stream, 200, new { jobs = ImageVideoService.JobsOf(id).Select(j => ImageVideoJobJson(j, root)) });
+    }
+
+    private static object ImageVideoJobJson(ImageVideoJob j, string root) => new
+    {
+        id = j.Id,
+        name = Path.GetFileName(j.Output),
+        rel = root.Length > 0 ? RelPath(root, j.Output) : Path.GetFileName(j.Output),
+        state = j.State,
+        stage = j.Stage,
+        done = j.Done,
+        total = j.Total,
+        error = j.Error,
+    };
 
     /// <summary>
     /// 作品文件夹里的某个 .exe → (完整路径, 作品根目录)。路径穿越防护同 ApiFile；另外只认 .exe，

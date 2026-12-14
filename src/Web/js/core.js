@@ -101,9 +101,17 @@ function uiForm({ title, message, fields, okText = '保存' }) {
     if (message) box.appendChild(el('div', 'modal-msg', message));
     fields.forEach((f, i) => {
       box.appendChild(el('label', 'modal-label', f.label));
-      const inp = el('input', 'modal-input'); inp.value = f.value || ''; inp.placeholder = f.placeholder || '';
+      // f.options = [{value, label}] 时画下拉框，否则是文本框
+      let inp;
+      if (f.options) {
+        inp = el('select', 'modal-input');
+        f.options.forEach(o => { const op = el('option', null, o.label); op.value = String(o.value); inp.appendChild(op); });
+        inp.value = String(f.value ?? f.options[0]?.value ?? '');
+      } else if (f.multiline) {
+        inp = el('textarea', 'modal-input'); inp.rows = f.multiline; inp.value = f.value || ''; inp.placeholder = f.placeholder || '';
+      } else { inp = el('input', 'modal-input'); inp.value = f.value || ''; inp.placeholder = f.placeholder || ''; }
       inp.addEventListener('keydown', e => {
-        if (e.key !== 'Enter') return;
+        if (e.key !== 'Enter' || f.multiline) return;   // 多行框里回车就是换行
         e.preventDefault();
         if (i < fields.length - 1) inputs[i + 1].focus(); else done(collect());
       });
@@ -336,7 +344,7 @@ if (!_stickyRO) new MutationObserver(scheduleStickyBars).observe(document.body,
 function stopTimers() { if (pollTimer) clearInterval(pollTimer); if (usageTimer) clearInterval(usageTimer); pollTimer = usageTimer = null; }
 
 function selectSection(key, noRender) {
-  section = key; renderGen++; stopTimers(); closeVideo(); closeAudio(); closeDrawer();   // renderGen++：作废卡片区还在路上的渲染
+  section = key; renderGen++; stopTimers(); hideVideo(); closeAudio(); closeDrawer();   // renderGen++：作废卡片区还在路上的渲染
   if (key === 'download') dlView = 'download';   // 进入分区先归位到下载列表视图，再写基线历史（encodeHash 依赖 dlView）
   const s = SECTIONS.find(x => x.key === key);
   buildTabs();
@@ -372,7 +380,7 @@ function encodeHash() {
   if (section === 'watch') return watchTab === 'fanbox' ? '#/watch' : '#/watch/' + watchTab;   // 作品监控的二级导航
   if (!s || !s.root) return '#/' + section;             // 其它叶子分区（账号访问 / 设置）
   const segs = stack.slice(1).map(e => {
-    const ctx = { ...e.ctx }; delete ctx.nodes; delete ctx.open;   // nodes 文件树缓存过大、open 详情折叠态是运行时状态，均不入 URL
+    const ctx = { ...e.ctx }; delete ctx.nodes; delete ctx.open; delete ctx.pick; delete ctx.i2vWatch;   // nodes 文件树缓存过大、open 详情折叠态是运行时状态，均不入 URL
     const c = Object.keys(ctx).length ? '~' + encodeURIComponent(JSON.stringify(ctx)) : '';
     return e.view + c;
   });
@@ -470,6 +478,7 @@ window.addEventListener('popstate', () => {
   if (HELP.isOpen) { hideHelp(); return; }   // 帮助面板同看图：返回手势只关掉它
   if (GS.isOpen) { GS.hide(); return; }   // 串流页同看图：返回手势只关掉它
   if (LB.isOpen) { LB.hide(); return; }   // 看图层先退：返回手势只关看图，不离开当前页
+  if (videoOpen) { hideVideo(); return; }   // 视频同看图：返回手势只关掉视频（停止播放）
   if (section === 'search') return;   // 搜索分区内不压历史层级（来源/查询词只 replace）
   if (section === 'download') { syncDlFromHash(); return; }
   const s = SECTIONS.find(x => x.key === section);

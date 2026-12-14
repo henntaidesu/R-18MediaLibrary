@@ -45,7 +45,7 @@ function restoreFromHash() {
   if (p.key === 'download') { restoreDownload(p); return; }
   if (p.key === 'watch') { watchTab = p.tab; selectSection('watch'); return; }
   if (!p.root) { selectSection(p.key); return; }
-  section = p.key; stopTimers(); closeVideo(); closeAudio(); closeDrawer();
+  section = p.key; stopTimers(); hideVideo(); closeAudio(); closeDrawer();
   buildTabs();
   makerSort = 0; workSort = 0;
   stack = p.stack.length ? p.stack : [{ view: SECTIONS.find(x => x.key === p.key).root, ctx: {} }];

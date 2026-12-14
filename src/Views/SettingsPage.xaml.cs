@@ -217,6 +217,10 @@ public partial class SettingsPage : UserControl
         ImageHostTestButton.Content = I18n.Tr("测试连接");
         ImageHostMigrateButton.Content = I18n.Tr("迁移封面");
         TranslateGroup.Header = HelpPanel.Header(I18n.Tr("图片翻译"), "17");
+        ComfyGroup.Header = I18n.Tr("AI 生成视频");
+        ComfyUrlLabel.Text = I18n.Tr("ComfyUI 地址");
+        ComfyTestButton.Content = I18n.Tr("测试连接");
+        ComfyStatusLabel.Text = I18n.Tr("作品文件页「🎞 AI 生成视频」把相邻两张图交给 ComfyUI 上的 Wan2.2 I2V-A14B 生成过渡动作。需要先启动 ComfyUI，并装好模型（点测试连接可检查）。");
         TransEnableLabel.Text = I18n.Tr("启用");
         TransTierLabel.Text = I18n.Tr("模型档位");
         TransDeviceLabel.Text = I18n.Tr("推理设备");
@@ -375,6 +379,7 @@ public partial class SettingsPage : UserControl
         TransDeviceCombo.SelectedIndex = AppConfig.TranslateDevice == "gpu" ? 1 : 0;
         TransPathBox.Text = TranslateModels.Root;
         TransFontBox.Text = AppConfig.TranslateFont;
+        ComfyUrlBox.Text = ComfyUiClient.BaseUrl;
 
         WebEnableCombo.SelectedIndex = AppConfig.WebEnabled ? 0 : 1;
         WebPortBox.Text = AppConfig.WebPort.ToString();
@@ -1014,6 +1019,24 @@ public partial class SettingsPage : UserControl
         ImageHostService.Invalidate();
         ImageHostService.Kick();
         UpdateImageHostStatus();
+    }
+
+    private void ComfyUrlBox_LostFocus(object sender, RoutedEventArgs e)
+    {
+        if (_loading)
+            return;
+        AppConfig.Write("comfyui", "url", ComfyUrlBox.Text.Trim());
+        ComfyUrlBox.Text = ComfyUiClient.BaseUrl;   // 回显补全协议后的地址
+    }
+
+    private async void ComfyTestButton_Click(object sender, RoutedEventArgs e)
+    {
+        // 点按钮那一下输入框可能还没失焦存库：先存
+        AppConfig.Write("comfyui", "url", ComfyUrlBox.Text.Trim());
+        ComfyUrlBox.Text = ComfyUiClient.BaseUrl;
+        ComfyStatusLabel.Text = I18n.Tr("测试中…");
+        var (ok, msg) = await ImageVideoService.CheckAsync();
+        ComfyStatusLabel.Text = (ok ? "✓ " : "✗ ") + msg;
     }
 
     private async void ImageHostTestButton_Click(object sender, RoutedEventArgs e)

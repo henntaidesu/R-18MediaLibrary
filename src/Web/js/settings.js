@@ -337,8 +337,16 @@ function libCard(l, refresh) {
   head.append(addF, scan, rescan, del); card.appendChild(head);
   (l.folders || []).forEach(f => {
     const row = el('div', 'librow');
+    const ed = el('button', 'mini', '编辑');
     const rm = el('button', 'mini danger', '移除');
-    row.append(el('span', 'fp', f), rm); card.appendChild(row);
+    row.append(el('span', 'fp', f), ed, rm); card.appendChild(row);
+    // 只改记录、不搬文件（同 openLibSettings 文件夹卡片的「编辑」，服务端会抽查新位置下有没有原来的作品）
+    ed.onclick = async () => {
+      const to = ((await uiPrompt('只修改路径记录，不会移动文件。请先把作品文件夹移到新位置，再在这里填新路径。', f, '编辑文件夹')) || '').trim();
+      if (!to || to === f) return;
+      const r = await apiPost('/api/lib/editfolder', { name: l.name, folder: f, to });
+      if (r.error) await uiAlert(r.error); else refresh();
+    };
     rm.onclick = async () => {
       if (!await uiConfirm(`从媒体库「${l.name}」移除文件夹？
 ${f}

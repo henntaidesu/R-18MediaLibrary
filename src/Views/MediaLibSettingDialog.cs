@@ -176,15 +176,23 @@ public class MediaLibSettingDialog
                 VerticalAlignment = VerticalAlignment.Center,
                 TextTrimming = TextTrimming.CharacterEllipsis,
             });
+            var editButton = new Button
+            {
+                Content = I18n.Tr("编辑"), Margin = new Thickness(8, 0, 0, 0), Style = (Style)Application.Current.Resources["MiniButton"],
+            };
             var removeButton = new Button
             {
                 Content = I18n.Tr("移除"), Margin = new Thickness(8, 0, 0, 0), Style = (Style)Application.Current.Resources["MiniDangerButton"],
             };
             var libName = lib.Name;
             var captured = folder;
+            editButton.Click += (_, _) => EditFolder(libName, captured);
             removeButton.Click += (_, _) => RemoveFolder(libName, captured);
-            Grid.SetColumn(removeButton, 1);
-            row.Children.Add(removeButton);
+            var rowActions = new StackPanel { Orientation = Orientation.Horizontal };
+            rowActions.Children.Add(editButton);
+            rowActions.Children.Add(removeButton);
+            Grid.SetColumn(rowActions, 1);
+            row.Children.Add(rowActions);
             panel.Children.Add(row);
         }
         card.Child = panel;
@@ -232,6 +240,22 @@ public class MediaLibSettingDialog
         // 只登记文件夹，扫描由"扫描元数据"按钮触发
         lib.Folders.Add(path);
         SaveLibs();
+    }
+
+    /// <summary>改路径（同 Web libCard 的「编辑」）：只改记录不搬文件，旧路径下的作品记录一并改到新路径。</summary>
+    private void EditFolder(string libName, string folder)
+    {
+        var dialog = new OpenFolderDialog { Title = I18n.Tr("选择媒体库文件夹") };
+        if (Directory.Exists(folder))
+            dialog.InitialDirectory = folder;
+        var win = OwnerWindow();
+        if ((win != null ? dialog.ShowDialog(win) : dialog.ShowDialog()) != true)
+            return;
+        if (MediaLibraryService.ChangeLibraryFolder(libName, folder, dialog.FolderName) is { } err)
+            InAppDialog.Info(_owner, I18n.Tr(err), I18n.Tr("媒体库"));
+        _libs = AppConfig.ReadMediaLibs();
+        RebuildCards();
+        LibsChanged?.Invoke();
     }
 
     private void RemoveFolder(string libName, string folder)

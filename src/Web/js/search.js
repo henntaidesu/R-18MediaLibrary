@@ -13,7 +13,7 @@
 // fanboxcc / fantia / pixiv 是按账号展开的模板（见 searchSources），下拉里的 key 写成「种类:用户号」
 const SEARCH_SOURCES = [
   { key: 'dlsite', label: 'DLsite', placeholder: '作品号(RJ/BJ/VJ)、社团号(RG) 或 DLsite 链接' },
-  { key: 'fanbox', label: 'Pawchive', placeholder: '作家名 / 作家 ID，或 pawchive 作家链接' },
+  { key: 'fanbox', label: 'Pawchive（FANBOX）', placeholder: '作家名 / 作家 ID，或 pawchive 作家链接' },
   { key: 'fanboxcc', label: 'FANBOX',
     placeholder: '作家名 / 作家 ID，或 fanbox.cc 主页链接；留空直接查询 = 我赞助 / 关注的作家' },
   { key: 'fantia', label: 'Fantia', placeholder: '作者主页链接 / 粉丝团号 / 投稿链接（关键字搜索需在「账号访问」登录 Fantia）',
@@ -90,7 +90,8 @@ function renderSearchArea() {
   pxDl.onclick = pxDownloadDetail;
   const pxBack = el('button', 'icon-btn', '返回'); pxBack.id = 'pxBackBtn'; pxBack.style.display = 'none'; pxBack.onclick = pxGoBackToList;
 
-  bar.append(src, inp, btn, autoAll, dlWatch, backList, fbDl, fbBack, ehBack, pxDl, pxBack, helpButton());   // ? 按当前来源打开对应章节
+  // 返回按钮一律放在工具栏最左（各来源的返回互斥显示，同一时刻至多一颗）；? 按当前来源打开对应章节
+  bar.append(backList, fbBack, ehBack, pxBack, src, inp, btn, autoAll, dlWatch, fbDl, pxDl, helpButton());
   host.appendChild(bar);
 
   // DLsite：社团网格与帖子列表分两个 pane（进帖子列表时只隐藏社团 pane，保留 DOM 与后台扫描，返回即缓存恢复）

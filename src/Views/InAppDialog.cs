@@ -179,9 +179,23 @@ public static class InAppDialog
     /// 回车在最后一个输入框上即确定，其余输入框上跳到下一个。
     /// </summary>
     public static string[]? Form(DependencyObject? owner, string title, string message,
-        (string Label, string Value)[] fields, string? okText = null)
+        (string Label, string Value)[] fields, string? okText = null) =>
+        Form(owner, title, message, fields.Select(f => (f.Label, f.Value, (FormOption[]?)null)).ToArray(), okText);
+
+    /// <summary>表单里下拉框的一个选项：Value 为返回值，Label 为显示文字。</summary>
+    public readonly record struct FormOption(string Value, string Label);
+
+    /// <summary>多字段表单，字段带 Options 时画下拉框（对齐 Web uiForm 的 options），返回所选项的 Value。</summary>
+    public static string[]? Form(DependencyObject? owner, string title, string message,
+        (string Label, string Value, FormOption[]? Options)[] fields, string? okText = null)
     {
-        var inputs = fields.Select(f => new TextBox { Text = f.Value }).ToArray();
+        var inputs = fields.Select(f => f.Options is { } opts
+            ? (Control)new ComboBox
+            {
+                ItemsSource = opts, DisplayMemberPath = nameof(FormOption.Label), SelectedValuePath = nameof(FormOption.Value),
+                SelectedValue = f.Value,
+            }
+            : new TextBox { Text = f.Value }).ToArray();
         var shown = OverlayHost.ShowModal(owner, close =>
         {
             var dim = new Grid { Background = new SolidColorBrush(Color.FromArgb(0x8C, 0, 0, 0)), Focusable = true };
@@ -219,7 +233,7 @@ public static class InAppDialog
                 panel.Children.Add(input);
             }
             if (inputs.Length > 0)
-                inputs[0].Loaded += (_, _) => { inputs[0].Focus(); inputs[0].SelectAll(); };
+                inputs[0].Loaded += (_, _) => { inputs[0].Focus(); (inputs[0] as TextBox)?.SelectAll(); };
 
             var buttons = new StackPanel
             {
@@ -256,7 +270,9 @@ public static class InAppDialog
             };
             return dim;
         });
-        return shown == true ? inputs.Select(t => t.Text).ToArray() : null;
+        return shown == true
+            ? inputs.Select(c => c is ComboBox cb ? cb.SelectedValue as string ?? "" : ((TextBox)c).Text).ToArray()
+            : null;
     }
 
     private static FrameworkElement BuildPrompt(

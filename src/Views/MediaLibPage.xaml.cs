@@ -171,6 +171,17 @@ public partial class MediaLibPage : UserControl
     // 播放队列都复用同一份枚举；离开详情或换作品即丢）。媒体库在 HDD / 网络盘上，每次重新枚举都是实打实的寻道
     private WorkFilesCache? _filesCache;
 
+    // 图片转视频（对齐 Web drawImagePicker / imageVideoJobs）：_pickImages 非 null 即处于选图模式，只对 _pickWork 这部作品有效
+    private HashSet<string>? _pickImages;
+    private string? _pickWork;
+    private readonly List<(Border Tile, Border Badge, string Path)> _pickTiles = [];
+    private int _pickLast = -1;
+    // 当前「作品文件」小节（任务完成后据此重建，新视频随即出现）
+    private StackPanel? _filesSection;
+    private string? _filesWork, _filesFolder;
+    private StackPanel? _i2vJobsPanel;
+    private bool _i2vSubscribed;
+
     // 整页预览状态
     private InlineMediaPlayer? _inlinePlayer;
     private List<string> _previewImages = [];
@@ -2048,6 +2059,22 @@ public partial class MediaLibPage : UserControl
     private void BuildDetailFiles(StackPanel section, string workId, string folder)
     {
         section.Children.Clear();
+        _filesSection = section;
+        _filesWork = workId;
+        _filesFolder = folder;
+        _i2vJobsPanel = null;
+        if (!_i2vSubscribed)
+        {
+            _i2vSubscribed = true;
+            ImageVideoService.Changed += job => Dispatcher.BeginInvoke(() => OnImageVideoChanged(job), DispatcherPriority.Background);
+        }
+        if (_pickWork != workId)
+            _pickImages = null;
+        if (_pickImages != null)
+        {
+            BuildImagePicker(section, workId, folder);
+            return;
+        }
         var bar = new DockPanel { Margin = new Thickness(0, 0, 0, 10) };
         var buttons = new StackPanel { Orientation = Orientation.Horizontal };
         // 选中的视图用主色按钮（Web .icon-btn.primary）
@@ -2076,6 +2103,17 @@ public partial class MediaLibPage : UserControl
             _treeThumbView = false;
             BuildDetailFiles(section, workId, folder);
         };
+        // 图片转视频：进入选图模式（Web 在本层有图片时才显示；桌面缩略图墙是整部作品的图，枚举前不知道有没有，故常驻）
+        var videoBtn = new Button { Content = "🎞 " + I18n.Tr("AI 生成视频"), Margin = new Thickness(0, 0, 8, 0) };
+        videoBtn.Click += (_, _) =>
+        {
+            _pickImages = [];
+            _pickWork = workId;
+            _pickLast = -1;
+            _treeThumbView = true;
+            BuildDetailFiles(section, workId, folder);
+        };
+        buttons.Children.Add(videoBtn);
         buttons.Children.Add(thumbBtn);
         buttons.Children.Add(listBtn);
         DockPanel.SetDock(buttons, Dock.Right);
@@ -2085,9 +2123,232 @@ public partial class MediaLibPage : UserControl
             Text = I18n.Tr("作品文件"), FontWeight = FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center,
         });
         section.Children.Add(bar);
+        _i2vJobsPanel = new StackPanel();
+        section.Children.Add(_i2vJobsPanel);
+        RefreshImageVideoJobs();
         var body = new ContentControl();
         section.Children.Add(body);
         FillDetailFiles(body, workId, folder, _treeThumbView);
+    }
+
+    // ---------- 图片转视频 ----------
+
+    /// <summary>选图模式：工具栏（已选数 / 全选 / 清空 / 生成视频 / 取消）+ 可点选的缩略图墙（Web drawImagePicker）。</summary>
+    private void BuildImagePicker(StackPanel section, string workId, string folder)
+    {
+        var bar = new DockPanel { Margin = new Thickness(0, 0, 0, 4) };
+        var buttons = new StackPanel { Orientation = Orientation.Horizontal };
+        var count = new TextBlock
+        {
+            Style = (Style)FindResource("CaptionText"), VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(0, 0, 10, 0),
+        };
+        var all = new Button { Content = I18n.Tr("全选") };
+        var none = new Button { Content = I18n.Tr("清空"), Margin = new Thickness(8, 0, 0, 0) };
+        var go = new Button
+        {
+            Content = "🎞 " + I18n.Tr("生成视频"), Margin = new Thickness(8, 0, 0, 0), Style = (Style)FindResource("AccentButton"),
+        };
+        var cancel = new Button { Content = I18n.Tr("取消"), Margin = new Thickness(8, 0, 0, 0) };
+        buttons.Children.Add(count);
+        buttons.Children.Add(all);
+        buttons.Children.Add(none);
+        buttons.Children.Add(go);
+        buttons.Children.Add(cancel);
+        DockPanel.SetDock(buttons, Dock.Right);
+        bar.Children.Add(buttons);
+        bar.Children.Add(new TextBlock
+        {
+            Text = I18n.Tr("AI 生成视频：选择图片"), FontWeight = FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center,
+        });
+        section.Children.Add(bar);
+        section.Children.Add(new TextBlock
+        {
+            Text = I18n.Tr("至少选两张、且在同一个文件夹：按文件名顺序，相邻两张分别作为一段的首帧和尾帧，由 AI 补出中间的动作。Shift + 点击可连选一段。"),
+            TextWrapping = TextWrapping.Wrap,
+            Style = (Style)FindResource("CaptionText"), FontSize = 12, Margin = new Thickness(0, 0, 0, 10),
+        });
+        var body = new ContentControl();
+        section.Children.Add(body);
+
+        _pickTiles.Clear();
+        void Sync()
+        {
+            var pick = _pickImages;
+            if (pick == null)
+                return;
+            count.Text = string.Format(I18n.Tr("已选 {0} / {1} 张"), pick.Count, _pickTiles.Count);
+            go.IsEnabled = pick.Count >= 2;
+            foreach (var (tile, badge, path) in _pickTiles)
+                ApplyPicked(tile, badge, pick.Contains(path));
+        }
+        _pickSync = Sync;
+        all.Click += (_, _) => { foreach (var t in _pickTiles) _pickImages?.Add(t.Path); Sync(); };
+        none.Click += (_, _) => { _pickImages?.Clear(); Sync(); };
+        cancel.Click += (_, _) => { _pickImages = null; BuildDetailFiles(section, workId, folder); };
+        go.Click += (_, _) => StartImageVideo(section, workId, folder);
+        Sync();
+        FillDetailFiles(body, workId, folder, thumbView: true);
+    }
+
+    private Action? _pickSync;
+
+    private void ApplyPicked(Border tile, Border badge, bool on)
+    {
+        if (on)
+        {
+            tile.BorderBrush = (Brush)FindResource("AccentLightBrush");   // Web .fcard.picked
+            tile.BorderThickness = new Thickness(2);
+            badge.Background = (Brush)FindResource("AccentBrush");
+            ((TextBlock)badge.Child).Foreground = Brushes.White;
+        }
+        else
+        {
+            tile.ClearValue(Border.BorderBrushProperty);
+            tile.ClearValue(Border.BorderThicknessProperty);
+            badge.Background = new SolidColorBrush(Color.FromArgb(0x8C, 0, 0, 0));
+            ((TextBlock)badge.Child).Foreground = Brushes.Transparent;
+        }
+    }
+
+    /// <summary>选图模式下单击缩略图：切换选中；Shift + 单击把上次点的那张到这张之间整段设成同一状态。</summary>
+    private void TogglePick(string path)
+    {
+        var pick = _pickImages;
+        if (pick == null)
+            return;
+        var i = _pickTiles.FindIndex(t => t.Path == path);
+        if ((Keyboard.Modifiers & ModifierKeys.Shift) != 0 && _pickLast >= 0 && i >= 0)
+        {
+            var on = !pick.Contains(path);
+            for (var k = Math.Min(_pickLast, i); k <= Math.Max(_pickLast, i); k++)
+                if (on) pick.Add(_pickTiles[k].Path); else pick.Remove(_pickTiles[k].Path);
+        }
+        else if (!pick.Remove(path))
+        {
+            pick.Add(path);
+        }
+        _pickLast = i;
+        _pickSync?.Invoke();
+    }
+
+    private void StartImageVideo(StackPanel section, string workId, string folder)
+    {
+        var files = _pickTiles.Select(t => t.Path).Where(p => _pickImages?.Contains(p) == true).ToList();
+        if (files.Count < 2)
+            return;
+        if (files.Count > ImageVideoService.MaxImages)
+        {
+            InAppDialog.Warn(this, string.Format(I18n.Tr("一次最多 {0} 张"), ImageVideoService.MaxImages), I18n.Tr("AI 生成视频"));
+            return;
+        }
+        if (files.Select(Path.GetDirectoryName).Distinct(StringComparer.OrdinalIgnoreCase).Count() > 1)
+        {
+            InAppDialog.Warn(this, I18n.Tr("只能选同一个文件夹里的图片"), I18n.Tr("AI 生成视频"));
+            return;
+        }
+        var dir = Path.GetDirectoryName(files[0])!;
+        var defName = string.Equals(Path.GetFullPath(dir).TrimEnd('\\'), Path.GetFullPath(folder).TrimEnd('\\'),
+            StringComparison.OrdinalIgnoreCase) ? workId : Path.GetFileName(dir);
+        var v = InAppDialog.Form(this, I18n.Tr("AI 生成视频"),
+            string.Format(I18n.Tr("共 {0} 张、{1} 段（首尾相接再多一段）。由 ComfyUI 上的 Wan2.2 逐段生成，每段约需几分钟，完成后保存在图片所在的文件夹。"),
+                files.Count, files.Count - 1),
+            [
+                (I18n.Tr("文件名"), defName, null),
+                (I18n.Tr("动作描述（提示词，留空用默认）"), "", null),
+                (I18n.Tr("每段时长"), "3",
+                    [new("2", I18n.Tr("2 秒")), new("3", I18n.Tr("3 秒")), new("4", I18n.Tr("4 秒")), new("5", I18n.Tr("5 秒"))]),
+                (I18n.Tr("分辨率"), "480", [new("480", I18n.Tr("480p（快）")), new("720", I18n.Tr("720p（约慢 2.5 倍）"))]),
+                (I18n.Tr("首尾相接"), "0",
+                    [new("0", I18n.Tr("否")), new("1", I18n.Tr("是（最后一张再过渡回第一张，可循环播放）"))]),
+            ], I18n.Tr("开始生成"));
+        if (v == null)
+            return;
+        int.TryParse(v[2], out var seconds);
+        int.TryParse(v[3], out var resolution);
+        ImageVideoService.Start(workId, files,
+            new ImageVideoOptions(v[1], resolution >= 720 ? 720 : 480, Math.Clamp(seconds, 1, 5), v[4] == "1"), v[0]);
+        _pickImages = null;
+        BuildDetailFiles(section, workId, folder);
+    }
+
+    /// <summary>转换任务有变化：本页看着的作品完成了就重建作品文件（新视频出现），否则只刷新进度行。</summary>
+    private void OnImageVideoChanged(ImageVideoJob job)
+    {
+        if (job.WorkId != _filesWork || _level != "detail" || _currentWork != job.WorkId || _filesSection == null)
+            return;
+        if (job.State == "done" && _pickImages == null && _filesFolder != null)   // 新视频落盘：重建文件墙
+        {
+            _filesCache = null;   // 目录里多了个文件：枚举缓存作废
+            BuildDetailFiles(_filesSection, job.WorkId, _filesFolder);
+            return;
+        }
+        RefreshImageVideoJobs();
+    }
+
+    /// <summary>进度行（Web .i2v-job）：名称 + 状态，进行中的带进度条。</summary>
+    private void RefreshImageVideoJobs()
+    {
+        var panel = _i2vJobsPanel;
+        if (panel == null || _filesWork == null)
+            return;
+        panel.Children.Clear();
+        foreach (var j in ImageVideoService.JobsOf(_filesWork))
+        {
+            var active = j.State is "queued" or "running";
+            var (text, brush) = j.State switch
+            {
+                "queued" => (I18n.Tr("排队中…"), (Brush)FindResource("CaptionBrush")),
+                "running" => (string.Format(I18n.Tr("{0}（已完成 {1} / {2} 段）"),
+                    j.Stage.Length > 0 ? I18n.Tr(j.Stage) : I18n.Tr("生成中"), j.Done, j.Total), (Brush)FindResource("CaptionBrush")),
+                "done" => ("✓ " + I18n.Tr("已生成"), new SolidColorBrush(Color.FromRgb(0x7b, 0xd8, 0x8f))),
+                "cancelled" => (I18n.Tr("已取消"), (Brush)FindResource("CaptionBrush")),
+                _ => ("✗ " + I18n.Tr("失败：") + j.Error, new SolidColorBrush(Color.FromRgb(0xff, 0x7a, 0x7a))),
+            };
+            var grid = new Grid();
+            grid.ColumnDefinitions.Add(new ColumnDefinition());
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            grid.RowDefinitions.Add(new RowDefinition());
+            grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            grid.Children.Add(new TextBlock { Text = "🎞 " + Path.GetFileName(j.Output), TextTrimming = TextTrimming.CharacterEllipsis });
+            var st = new TextBlock { Text = text, Foreground = brush, Margin = new Thickness(12, 0, 0, 0), TextWrapping = TextWrapping.Wrap, MaxWidth = 600 };
+            Grid.SetColumn(st, 1);
+            grid.Children.Add(st);
+            if (active)
+            {
+                var cancel = new Button
+                {
+                    Content = I18n.Tr("取消"), Style = (Style)FindResource("MiniDangerButton"), Margin = new Thickness(12, 0, 0, 0),
+                    VerticalAlignment = VerticalAlignment.Center,
+                };
+                var jobId = j.Id;
+                var jobName = Path.GetFileName(j.Output);
+                cancel.Click += (_, _) =>
+                {
+                    if (InAppDialog.Confirm(this, string.Format(I18n.Tr("取消生成「{0}」？已生成的部分会丢弃。"), jobName),
+                            I18n.Tr("AI 生成视频"), danger: true))
+                        ImageVideoService.Cancel(jobId);
+                };
+                Grid.SetColumn(cancel, 2);
+                grid.Children.Add(cancel);
+                var bar = new ProgressBar
+                {
+                    Height = 4, Minimum = 0, Maximum = Math.Max(1, j.Total), Value = j.Done, Margin = new Thickness(0, 6, 0, 0),
+                };
+                Grid.SetRow(bar, 1);
+                Grid.SetColumnSpan(bar, 3);
+                grid.Children.Add(bar);
+            }
+            panel.Children.Add(new Border
+            {
+                Style = (Style)FindResource("Card"), Padding = new Thickness(12, 8, 12, 8), Margin = new Thickness(0, 0, 0, 6),
+                Child = grid,
+            });
+            TextElement.SetFontSize(grid, 13);
+        }
+        if (panel.Children.Count > 0)
+            panel.Margin = new Thickness(0, 0, 0, 4);
     }
 
     private async void FillDetailFiles(ContentControl host, string workId, string folder, bool thumbView)
@@ -2105,6 +2366,8 @@ public partial class MediaLibPage : UserControl
                 return;
             cache.Images ??= images;
             host.Content = BuildThumbWrap(images);
+            if (_pickImages != null)
+                _pickSync?.Invoke();   // 选图模式：格子建好后刷新「已选 N / 共 M 张」
         }
         else
         {
@@ -2385,6 +2648,25 @@ public partial class MediaLibPage : UserControl
         };
         thumbs.Add((thumb, path));   // 由 QueueVisibleThumbs 按可见性排队、PumpThumbsAsync 后台解码
         panel.Children.Add(thumb);
+        var picking = _pickImages != null;
+        if (picking)
+        {
+            // 选图模式的勾选圆点（Web .fthumb .fpick）
+            var badge = new Border
+            {
+                Width = 22, Height = 22, CornerRadius = new CornerRadius(11), Margin = new Thickness(6),
+                HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Top,
+                BorderBrush = new SolidColorBrush(Color.FromArgb(0x80, 0xff, 0xff, 0xff)), BorderThickness = new Thickness(1),
+                Child = new TextBlock
+                {
+                    Text = "✓", FontSize = 13, FontWeight = FontWeights.Bold,
+                    HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center,
+                },
+            };
+            panel.Children.Add(badge);
+            _pickTiles.Add((tile, badge, path));
+            ApplyPicked(tile, badge, _pickImages!.Contains(path));
+        }
         var name = new TextBlock
         {
             Text = Path.GetFileName(path),
@@ -2396,7 +2678,13 @@ public partial class MediaLibPage : UserControl
         Grid.SetRow(name, 1);
         panel.Children.Add(name);
         tile.Child = panel;
-        tile.MouseLeftButtonUp += (_, _) => ShowPreview(path);
+        tile.MouseLeftButtonUp += (_, _) =>
+        {
+            if (picking)
+                TogglePick(path);
+            else
+                ShowPreview(path);
+        };
         return tile;
     }
 

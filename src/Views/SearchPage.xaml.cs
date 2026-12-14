@@ -442,7 +442,7 @@ public partial class SearchPage : UserControl
         _buildingSources = true;
         SourceBox.Items.Clear();
         SourceBox.Items.Add(new ComboBoxItem { Content = "DLsite", Tag = SourceDlsite });
-        SourceBox.Items.Add(new ComboBoxItem { Content = "Pawchive", Tag = SourceFanbox });
+        SourceBox.Items.Add(new ComboBoxItem { Content = "Pawchive（FANBOX）", Tag = SourceFanbox });
         foreach (var a in FanboxSource.OfficialAccounts)
             SourceBox.Items.Add(new ComboBoxItem { Content = FanboxSource.OfficialLabel(a), Tag = $"{SourceFanboxCc}:{a.UserId}" });
         // Fantia：同 pixiv，有账号时每个账号一项，一个都没有时是匿名的「Fantia」
